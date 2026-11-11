@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Clippy Cord
+Comment=Record a screen, window, or screen portion
+Type=Application
+Icon=io.github.k33wee.clippy-cord-symbolic
+Exec=cosmic-applet-clippy-cord
+Terminal=false
+StartupNotify=true
+Categories=AudioVideo;Recorder;Utility;X-Cosmic;X-Iced;
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto

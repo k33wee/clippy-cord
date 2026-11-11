@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.k33wee.clippy-cord</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Clippy Cord</name>
+  <summary>A focused screen recording applet for COSMIC</summary>
+  <developer id="io.github.k33wee"><name>k33wee</name></developer>
+  <description>
+    <p>Record a screen, window, or selected portion without a studio full of controls. Choose audio outputs and microphones, pause when needed, and save your recording to a file.</p>
+    <p>Clippy Cord uses the desktop screen capture portal, PipeWire, and hardware-accelerated encoding whenever available.</p>
+  </description>
+  <launchable type="desktop-id">io.github.k33wee.clippy-cord.desktop</launchable>
+  <provides><binary>cosmic-applet-clippy-cord</binary></provides>
+  <categories><category>AudioVideo</category><category>Recorder</category><category>Utility</category></categories>
+  <url type="homepage">https://github.com/k33wee/clippy-cord</url>
+  <url type="bugtracker">https://github.com/k33wee/clippy-cord/issues</url>
+  <content_rating type="oars-1.1"/>
+  <custom><value key="cosmic-portal">true</value></custom>
+</component>

@@ -1,0 +1,948 @@
+use std::{
+    fmt,
+    os::fd::{AsRawFd, OwnedFd},
+    path::PathBuf,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use gst::prelude::*;
+use gst_video::prelude::*;
+
+use crate::{
+    encoder::{self, Encoder},
+    geometry::Crop,
+    output::Output,
+    portal::Capture,
+};
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    /// Attaches a shared handle to the live capture: one recording per portal
+    /// selection.
+    Start {
+        source: Arc<Source>,
+        destination: PathBuf,
+        audio: Vec<String>,
+        crop: Crop,
+    },
+    Pause,
+    Resume,
+    Stop,
+}
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    Ready(Vec<Encoder>),
+    Started { encoder: Encoder },
+    Paused(Duration),
+    Resumed(Duration),
+    Finished(PathBuf),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Controller(mpsc::Sender<Command>);
+
+impl Controller {
+    pub fn send(&self, command: Command) -> Result<()> {
+        self.0
+            .send(command)
+            .map_err(|_| anyhow::anyhow!("The recording service has stopped. Restart Clippy Cord."))
+    }
+}
+
+/// xdg-desktop-portal-cosmic allows exactly one PipeWire remote per screencast
+/// session; a second `OpenPipeWireRemote` never yields frames. The source
+/// therefore opens that single remote once and keeps one pipeline alive: the
+/// preview taps a tee, and the encoder branch attaches for recording.
+pub struct Source {
+    pipeline: gst::Pipeline,
+    tee: gst::Element,
+    record_pad: OnceLock<gst::Pad>,
+    width: u32,
+    height: u32,
+    /// Keeps the single portal remote open for the capture's lifetime; the
+    /// pipeline must reach NULL before this closes.
+    #[allow(dead_code)] // held for lifetime only; closing happens via Drop order
+    fd: OwnedFd,
+    #[allow(dead_code)] // held for lifetime only; Drop closes the portal session
+    capture: Option<Arc<Capture>>,
+}
+
+impl fmt::Debug for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Source")
+            .field("size", &(self.width, self.height))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+fn rgba_frame(sample: &gst::Sample) -> Result<Snapshot> {
+    let info =
+        gst_video::VideoInfo::from_caps(sample.caps().context("Capture returned no format")?)?;
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(
+        sample.buffer().context("Capture returned no frame")?,
+        &info,
+    )?;
+    let stride = usize::try_from(frame.plane_stride()[0]).context("Invalid stride")?;
+    let (width, height) = (info.width(), info.height());
+    let row_bytes = width as usize * 4;
+    let plane = frame.plane_data(0)?;
+    let mut rgba = Vec::with_capacity(row_bytes * height as usize);
+    for row in 0..height as usize {
+        rgba.extend_from_slice(
+            plane
+                .get(row * stride..row * stride + row_bytes)
+                .context("Incomplete frame")?,
+        );
+    }
+    Ok(Snapshot {
+        width,
+        height,
+        rgba: rgba.into(),
+    })
+}
+
+/// Builds pipewiresrc ! videoconvert ! tee with a preview appsink, plays until
+/// the first frame arrives, then parks the pipeline in PAUSED so the stream
+/// stays connected without spending CPU until recording begins.
+pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
+    ensure_gst_init()?;
+    let fd = capture.open_remote()?;
+    let pipeline = gst::Pipeline::default();
+    let source = gst::ElementFactory::make("pipewiresrc")
+        .property("fd", fd.as_raw_fd())
+        .property("path", capture.node.to_string())
+        .property("do-timestamp", true)
+        .property("keepalive-time", 1000i32)
+        .build()
+        .context("PipeWire capture is unavailable. Install gstreamer1.0-pipewire.")?;
+    let convert = gst::ElementFactory::make("videoconvert")
+        .property("n-threads", 2u32)
+        .build()?;
+    let tee = gst::ElementFactory::make("tee").build()?;
+    let preview = gst::parse::bin_from_description(
+        "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview max-buffers=2 drop=true sync=false",
+        true,
+    )?;
+    pipeline.add_many([&source, &convert, &tee, preview.upcast_ref()])?;
+    gst::Element::link_many([&source, &convert, &tee, preview.upcast_ref()])?;
+    pipeline.set_state(gst::State::Playing)?;
+    let appsink = pipeline
+        .by_name("preview")
+        .and_then(|element| element.downcast::<gst_app::AppSink>().ok())
+        .context("Preview sink missing")?;
+    let sample = appsink
+        .try_pull_sample(gst::ClockTime::from_seconds(10))
+        .context("No frames arrived from the selected screen. Try choosing it again.")?;
+    let snapshot = rgba_frame(&sample)?;
+    let source = Source {
+        pipeline,
+        tee,
+        record_pad: OnceLock::new(),
+        width: snapshot.width,
+        height: snapshot.height,
+        fd,
+        capture: Some(capture),
+    };
+    // The pipeline stays PLAYING for the whole session: pipewiresrc can
+    // deadlock on PAUSED->PLAYING resumes, so pause is implemented purely on
+    // the data path instead of via pipeline state.
+    Ok((source, snapshot))
+}
+
+impl Source {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn set_state(&self, state: gst::State) -> Result<()> {
+        self.pipeline
+            .set_state(state)
+            .context("Could not change capture state")?;
+        self.pipeline
+            .state(gst::ClockTime::from_seconds(5))
+            .0
+            .context("Capture state change timed out")?;
+        Ok(())
+    }
+
+    fn record_pad(&self) -> Result<&gst::Pad> {
+        if let Some(pad) = self.record_pad.get() {
+            return Ok(pad);
+        }
+        let pad = self
+            .tee
+            .request_pad_simple("src_%u")
+            .context("Capture tee has no free pad")?;
+        // Single worker thread: no race is possible; ignore a lost one anyway.
+        let _ = self.record_pad.set(pad);
+        Ok(self.record_pad.get().expect("just set"))
+    }
+
+    /// Attach an encoder branch to the capture tee. Branch elements are
+    /// returned so a failed encoder attempt can be torn down and retried
+    /// without disturbing the single portal connection.
+    #[allow(clippy::too_many_arguments)]
+    fn attach(
+        &self,
+        attempt: usize,
+        encoder: Encoder,
+        crop: Crop,
+        destination: &std::path::Path,
+        audio: &[String],
+        gate: &Arc<AtomicBool>,
+    ) -> Result<Branch> {
+        let (width, height) = self.dimensions();
+        let right = width
+            .checked_sub(crop.left + crop.width)
+            .context("Selection exceeds the captured width")?;
+        let bottom = height
+            .checked_sub(crop.top + crop.height)
+            .context("Selection exceeds the captured height")?;
+        // The tee hands out system-memory BGRA; every encoder chain either
+        // uploads it (CUDA/VA) or converts it (CPU).
+        let chain = gst::parse::bin_from_description(
+            &format!(
+                "queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! videocrop left={} top={} right={right} bottom={bottom} ! {}",
+                crop.left,
+                crop.top,
+                encoder::chain(encoder),
+            ),
+            true,
+        )?;
+        let mux = gst::ElementFactory::make("matroskamux")
+            .name(format!("clippy-cord-mux-{attempt}"))
+            .property("writing-app", "Clippy Cord")
+            .build()?;
+        // sync=false: a file writer must never wait on the pipeline clock,
+        // including when posting EOS after finalize.
+        let sink = gst::ElementFactory::make("filesink")
+            .property(
+                "location",
+                destination
+                    .to_str()
+                    .context("Recording path is not UTF-8")?,
+            )
+            .property("sync", false)
+            .build()?;
+        self.pipeline.add_many([chain.upcast_ref(), &mux, &sink])?;
+        gst::Element::link_many([chain.upcast_ref(), &mux, &sink])?;
+        let mut elements = vec![chain.clone().upcast(), mux.clone(), sink.upcast()];
+        elements.extend(add_audio(&self.pipeline, &mux, audio)?);
+        // Bring every branch element up to the pipeline's state BEFORE the tee
+        // starts feeding it: CUDA negotiation fails if buffers arrive while
+        // elements are still mid-transition.
+        for element in &elements {
+            element.sync_state_with_parent()?;
+        }
+        let tee_pad = self.record_pad()?;
+        let chain_sink = chain
+            .sink_pads()
+            .into_iter()
+            .next()
+            .context("Encoder chain has no input")?;
+        // Pause gate: discard raw frames before encoding while paused.
+        chain_sink.add_probe(gst::PadProbeType::BUFFER, {
+            let gate = gate.clone();
+            move |_, _| {
+                if gate.load(Ordering::Acquire) {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            }
+        });
+        // Every muxer input is restamped onto a free-running monotonic
+        // clock: Matroska stores presentation time only, so a content clock
+        // (one step per buffer) keeps files gap-free across pauses, encoder
+        // restarts, and live-source jitter. Audio buffers are also discarded
+        // while paused; raw video is dropped earlier, before encoding.
+        for pad in mux.sink_pads() {
+            let is_audio = pad.name().starts_with("audio");
+            let last_ns = Arc::new(AtomicU64::new(0));
+            let gate = gate.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                // Audio keeps flowing from the sources during pause (an idle
+                // mixer closes its output early) and is dropped here instead.
+                if is_audio && gate.load(Ordering::Acquire) {
+                    return gst::PadProbeReturn::Drop;
+                }
+                let Some(buffer) = info.buffer_mut() else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let step_ns = if is_audio {
+                    buffer
+                        .duration()
+                        .map(|duration| duration.nseconds())
+                        .filter(|ns| (1_000_000..100_000_000).contains(ns))
+                        .unwrap_or(10_000_000)
+                } else {
+                    buffer
+                        .duration()
+                        .map(|duration| duration.nseconds())
+                        .filter(|ns| (5_000_000..100_000_000).contains(ns))
+                        .unwrap_or(33_333_333)
+                };
+                let buffer = buffer.make_mut();
+                // Start from the first buffer's own timestamp so stamps stay
+                // inside the pad's segment (which begins at attach time); from
+                // then on, one step per buffer keeps the clock gap-free.
+                let previous = last_ns.load(Ordering::Acquire);
+                let next = if previous == 0 {
+                    buffer.pts().map(|pts| pts.nseconds()).unwrap_or(step_ns)
+                } else {
+                    previous + step_ns
+                };
+                last_ns.store(next, Ordering::Release);
+                let stamp = gst::ClockTime::from_nseconds(next);
+                buffer.set_pts(Some(stamp));
+                buffer.set_dts(Some(stamp));
+                gst::PadProbeReturn::Ok
+            });
+        }
+        // Completion is observed on the data path: an EOS event leaving the
+        // muxer means the container trailer is written. Bus EOS messages are
+        // unreliable here because preview appsink branches never post one.
+
+        tee_pad
+            .link(&chain_sink)
+            .context("Could not attach encoder")?;
+        let mux_eos = Arc::new(AtomicBool::new(false));
+        let observed = mux_eos.clone();
+        mux.static_pad("src")
+            .context("Muxer has no output")?
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if info
+                    .event()
+                    .is_some_and(|event| event.type_() == gst::EventType::Eos)
+                {
+                    observed.store(true, Ordering::Release);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        Ok(Branch {
+            elements,
+            mux,
+            mux_eos,
+            tee_pad: tee_pad.clone(),
+            chain_sink,
+        })
+    }
+}
+
+/// The encoder half of the recording, detachable for encoder fallback.
+struct Branch {
+    elements: Vec<gst::Element>,
+    mux: gst::Element,
+    mux_eos: Arc<AtomicBool>,
+    tee_pad: gst::Pad,
+    chain_sink: gst::Pad,
+}
+
+impl Branch {
+    fn detach(&mut self, pipeline: &gst::Pipeline) {
+        let _ = self.tee_pad.unlink(&self.chain_sink);
+        // Keep the tee request pad for the next encoder attempt.
+        let elements = std::mem::take(&mut self.elements);
+        for element in elements {
+            let _ = element.set_state(gst::State::Null);
+            let _ = pipeline.remove(&element);
+        }
+    }
+
+    /// Wait until the muxer receives an encoded video buffer; a PLAYING
+    /// pipeline with a live source proves nothing on its own.
+    /// Waits until the muxer emits its first output buffer. The muxer only
+    /// writes once every connected sink pad (video and each audio mix input)
+    /// has delivered, so this proves the whole branch is actually producing,
+    /// not merely linked and PLAYING.
+    fn wait_first_frame(&self) -> Result<()> {
+        let pad = self.mux.static_pad("src").context("Muxer has no output")?;
+        let got_frame = Arc::new(AtomicBool::new(false));
+        let observed = got_frame.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            observed.store(true, Ordering::Release);
+            gst::PadProbeReturn::Remove
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // pop_filtered needs no bus poll and never blocks; the deadline makes
+        // this loop deterministic even if nothing ever flows.
+        while !got_frame.load(Ordering::Acquire) {
+            if let Some(message) = self
+                .mux
+                .bus()
+                .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error, gst::MessageType::Eos]))
+            {
+                bail!(
+                    "{}",
+                    message_error(&message)
+                        .unwrap_or_else(|| "The selected screen stopped producing frames.".into())
+                );
+            }
+            if Instant::now() >= deadline {
+                bail!("No encoded video arrived within 10 seconds.");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+}
+
+fn add_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    devices: &[String],
+) -> Result<Vec<gst::Element>> {
+    if devices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sources: Vec<_> = devices
+        .iter()
+        .enumerate()
+        .map(|(index, device)| {
+            gst::ElementFactory::make("pulsesrc")
+                .name(format!("audio_{index}"))
+                .property("device", device)
+                .property("do-timestamp", true)
+                .property("provide-clock", false)
+                .build()
+                .context("Audio capture is unavailable. Install the GStreamer PulseAudio plugin.")
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut added = mix_audio(pipeline, mux, &sources)?;
+    added.extend(sources.iter().cloned());
+    Ok(added)
+}
+
+/// Mixes any live audio sources into one stereo track, attenuating each so a
+/// full house of sources still cannot clip the mix.
+fn mix_audio(
+    pipeline: &gst::Pipeline,
+    mux: &gst::Element,
+    sources: &[gst::Element],
+) -> Result<Vec<gst::Element>> {
+    // ignore-inactive-pads stays FALSE: with it enabled the mixer can close
+    // its output before a slow (cold/suspended) source ever activates, which
+    // makes the muxer drop the audio track entirely. Waiting for all selected
+    // sources keeps the recording deterministic; explicit latency bounds it.
+    let mix = gst::ElementFactory::make("audiomixer")
+        .property("latency", 100_000_000u64)
+        .build()?;
+    let tail = gst::parse::bin_from_description(
+        "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=160000 ! queue",
+        true,
+    )?;
+    pipeline.add_many([&mix, tail.upcast_ref()])?;
+    gst::Element::link_many([&mix, tail.upcast_ref(), mux])?;
+    let mut added = vec![mix.clone(), tail.upcast()];
+    for source in sources {
+        let conversion = gst::parse::bin_from_description(
+            &format!(
+                "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={} ! queue max-size-time=200000000 max-size-bytes=0 max-size-buffers=0",
+                1.0 / sources.len() as f64,
+            ),
+            true,
+        )?;
+        pipeline.add_many([source, conversion.upcast_ref()])?;
+        gst::Element::link_many([source, conversion.upcast_ref(), &mix])?;
+        added.push(conversion.upcast());
+    }
+    Ok(added)
+}
+
+fn message_error(message: &gst::Message) -> Option<String> {
+    if let gst::MessageView::Error(error) = message.view() {
+        eprintln!(
+            "Recording error from {:?}: {} ({:?})",
+            message.src().map(|source| source.path_string()),
+            error.error(),
+            error.debug()
+        );
+        Some(format!("{}", error.error()))
+    } else {
+        None
+    }
+}
+
+struct Active {
+    source: Arc<Source>,
+    branch: Branch,
+    output: Output,
+    audio: Vec<String>,
+    elapsed: Duration,
+    resumed: Option<Instant>,
+    paused_since: Option<Instant>,
+    gate: Arc<AtomicBool>,
+}
+
+impl Active {
+    fn start(
+        source: Arc<Source>,
+        destination: &std::path::Path,
+        audio: &[String],
+        crop: Crop,
+        encoders: &[Encoder],
+    ) -> Result<(Self, Encoder)> {
+        let mut errors = Vec::new();
+        let gate = Arc::new(AtomicBool::new(false));
+        for (attempt, &encoder) in encoders.iter().enumerate() {
+            let output = Output::new(destination)?;
+            let attempt = (|| -> Result<Branch> {
+                let branch = source.attach(attempt, encoder, crop, output.path(), audio, &gate)?;
+                branch.wait_first_frame()?;
+                Ok(branch)
+            })();
+            match attempt {
+                Ok(branch) => {
+                    return Ok((
+                        Self {
+                            source,
+                            branch,
+                            output,
+                            audio: audio.to_vec(),
+                            elapsed: Duration::ZERO,
+                            resumed: Some(Instant::now()),
+                            paused_since: None,
+                            gate,
+                        },
+                        encoder,
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("Cannot start {}: {error:#}", encoder.label);
+                    errors.push(format!("{}: {error:#}", encoder.label));
+                }
+            }
+        }
+        bail!("Recording could not start. {}", errors.join("\n"));
+    }
+
+    fn audio_error(&self) -> Option<String> {
+        for (index, expected) in self.audio.iter().enumerate() {
+            let Some(source) = self
+                .source
+                .pipeline
+                .by_name_recurse_up(&format!("audio_{index}"))
+            else {
+                continue;
+            };
+            let current = source.property::<String>("current-device");
+            if !current.is_empty() && current != *expected {
+                return Some(format!(
+                    "Audio source {expected} disconnected or was moved to {current}. Recording stopped to avoid capturing a different device."
+                ));
+            }
+        }
+        None
+    }
+
+    fn pause(&mut self) -> Result<Duration> {
+        if let Some(resumed) = self.resumed {
+            self.elapsed += resumed.elapsed();
+            self.resumed = None;
+            self.paused_since = Some(Instant::now());
+            self.gate.store(true, Ordering::Release);
+        }
+        Ok(self.elapsed)
+    }
+
+    fn resume(&mut self) -> Result<Duration> {
+        if let Some(paused_since) = self.paused_since.take() {
+            let _ = paused_since;
+            self.gate.store(false, Ordering::Release);
+            self.resumed = Some(Instant::now());
+        }
+        Ok(self.elapsed)
+    }
+
+    fn finish(mut self, eos_already: bool) -> Result<PathBuf> {
+        let result = (|| {
+            if !eos_already {
+                // EOS the muxer pads directly: the muxer finalizes once every
+                // sink pad receives EOS, then pushes EOS downstream, which the
+                // mux-output probe reports as completion. The audio pads may
+                // already carry EOS from the idle mixer after a pause, so only
+                // the video pad is mandatory here.
+                let mut video_eos = false;
+                for pad in self.branch.mux.sink_pads() {
+                    let sent = pad.send_event(gst::event::Eos::new());
+                    if pad.name().starts_with("video") {
+                        video_eos |= sent;
+                    }
+                }
+                if !video_eos {
+                    bail!("Could not finish the recording stream");
+                }
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while !self.branch.mux_eos.load(Ordering::Acquire) {
+                    if let Some(message) = self
+                        .source
+                        .pipeline
+                        .bus()
+                        .and_then(|bus| bus.pop_filtered(&[gst::MessageType::Error]))
+                        && let Some(error) = message_error(&message)
+                    {
+                        bail!("{error}");
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("Timed out while finishing the recording");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            self.branch.detach(&self.source.pipeline);
+            self.source.set_state(gst::State::Null)?;
+            Ok(())
+        })();
+        let output = self.output;
+        let source = self.source;
+        drop(source);
+        match result {
+            Ok(()) => output.finish(),
+            Err(error) => Err(with_recovery(error, output)),
+        }
+    }
+
+    fn fail(self, error: anyhow::Error) -> anyhow::Error {
+        drop(self.source);
+        with_recovery(error, self.output)
+    }
+}
+
+fn with_recovery(error: anyhow::Error, output: Output) -> anyhow::Error {
+    match output.recover() {
+        Ok(Some(path)) => anyhow::anyhow!(
+            "{error:#}\nPartial recording preserved at {}",
+            path.display()
+        ),
+        Ok(None) => error,
+        Err(recovery) => {
+            anyhow::anyhow!("{error:#}\nCould not preserve the partial recording: {recovery:#}")
+        }
+    }
+}
+
+fn ensure_gst_init() -> Result<()> {
+    static INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    INIT.get_or_init(|| gst::init().map_err(|error| error.to_string()))
+        .clone()
+        .map_err(|error| anyhow::anyhow!("Cannot initialize GStreamer: {error}"))
+}
+
+pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("clippy-cord-recorder".into())
+        .spawn(move || {
+            if let Err(error) = ensure_gst_init() {
+                let _ = events.send(Event::Failed(format!("{error:#}")));
+                return;
+            }
+            let encoders = encoder::available();
+            if encoders.is_empty() {
+                let _ = events.send(Event::Failed("No H.264 encoder is usable. Install the GStreamer ugly/bad plugins or your GPU encoding driver, then restart Clippy Cord.".into()));
+                return;
+            }
+            let _ = events.send(Event::Ready(encoders.clone()));
+            let mut active: Option<Active> = None;
+            loop {
+                let command = if active.is_some() {
+                    rx.recv_timeout(Duration::from_millis(100))
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
+                let event = match command {
+                    Ok(Command::Start {
+                        source,
+                        destination,
+                        audio,
+                        crop,
+                    }) if active.is_none() => {
+                        match Active::start(source, &destination, &audio, crop, &encoders) {
+                            Ok((recording, encoder)) => {
+                                active = Some(recording);
+                                Some(Event::Started { encoder })
+                            }
+                            Err(error) => Some(Event::Failed(format!("{error:#}"))),
+                        }
+                    }
+                    Ok(Command::Pause) if active.is_some() => {
+                        match active.as_mut().unwrap().pause() {
+                            Ok(elapsed) => Some(Event::Paused(elapsed)),
+                            Err(error) => Some(Event::Failed(format!(
+                                "{}",
+                                active.take().unwrap().fail(error)
+                            ))),
+                        }
+                    }
+                    Ok(Command::Resume) if active.is_some() => {
+                        match active.as_mut().unwrap().resume() {
+                            Ok(elapsed) => Some(Event::Resumed(elapsed)),
+                            Err(error) => Some(Event::Failed(format!(
+                                "{}",
+                                active.take().unwrap().fail(error)
+                            ))),
+                        }
+                    }
+                    Ok(Command::Stop) if active.is_some() => {
+                        Some(match active.take().unwrap().finish(false) {
+                            Ok(path) => Event::Finished(path),
+                            Err(error) => Event::Failed(format!("{error:#}")),
+                        })
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(recording) = active.take() {
+                            let _ = recording.finish(false);
+                        }
+                        return;
+                    }
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    let _ = events.send(event);
+                }
+                if let Some(recording) = active.as_ref() {
+                    if let Some(error) = recording.audio_error() {
+                        let recording = active.take().unwrap();
+                        let _ = events.send(Event::Failed(format!(
+                            "{}",
+                            recording.fail(anyhow::anyhow!(error))
+                        )));
+                        continue;
+                    }
+                    let bus = recording.source.pipeline.bus().unwrap();
+                    if let Some(message) =
+                        bus.pop_filtered(&[gst::MessageType::Eos, gst::MessageType::Error])
+                    {
+                        let recording = active.take().unwrap();
+                        let event = if let Some(error) = message_error(&message) {
+                            Event::Failed(format!(
+                                "{}",
+                                recording.fail(anyhow::anyhow!(error))
+                            ))
+                        } else {
+                            match recording.finish(true) {
+                                Ok(path) => Event::Finished(path),
+                                Err(error) => Event::Failed(format!("{error:#}")),
+                            }
+                        };
+                        let _ = events.send(event);
+                    }
+                }
+            }
+        })
+        .expect("recording worker thread could not start");
+    Controller(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Full record path minus the portal: attach an encoder branch with mixed
+    /// audio, pause, resume, stop, and validate the file with ffprobe.
+    #[test]
+    fn records_crops_pauses_and_finalizes() {
+        gst::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("test.mkv");
+
+        // A stand-in source shaped like the portal preview: test frames, tee,
+        // and a paused parked state before recording.
+        let pipeline = gst::Pipeline::default();
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let tee = gst::ElementFactory::make("tee").build().unwrap();
+        let preview = gst::parse::bin_from_description(
+            "queue ! videoconvert ! video/x-raw,format=RGBA ! appsink max-buffers=1 drop=true sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline
+            .add_many([&source, &convert, &tee, preview.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([&source, &convert, &tee, preview.upcast_ref()]).unwrap();
+        let record_source = Source {
+            pipeline: pipeline.clone(),
+            tee: tee.clone(),
+            record_pad: OnceLock::new(),
+            width: 320,
+            height: 240,
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            capture: None,
+        };
+        record_source.set_state(gst::State::Playing).unwrap();
+
+        let audio: Vec<String> = Vec::new();
+        let (active, encoder) = Active::start(
+            Arc::new(record_source),
+            &destination,
+            &audio,
+            Crop {
+                left: 32,
+                top: 24,
+                width: 256,
+                height: 192,
+            },
+            &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
+        )
+        .unwrap();
+        assert!(!encoder.hardware);
+
+        let mut active = active;
+        std::thread::sleep(Duration::from_millis(700));
+        active.pause().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        active.resume().unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+
+        let path = active.finish(false).unwrap();
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .expect("Install ffmpeg for media tests");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let streams = metadata["streams"].as_array().unwrap();
+        let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 256);
+        assert_eq!(video["height"], 192);
+        let duration: f64 = metadata["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1.1..1.9).contains(&duration), "pause leaked: {duration}s");
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+    }
+
+    /// Multiple simultaneous audio sources are mixed into one stereo track at
+    /// safe levels, and a muxer finalized via its sink pads publishes a
+    /// decodable file without a pipeline-wide EOS.
+    #[test]
+    fn mixes_multiple_audio_sources_into_one_track() {
+        gst::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("audio-only.mkv");
+        let output = crate::output::Output::new(&destination).unwrap();
+        let pipeline = gst::Pipeline::default();
+        let mux = gst::ElementFactory::make("matroskamux").build().unwrap();
+        let sink = gst::ElementFactory::make("filesink")
+            .property("location", output.path().to_str().unwrap())
+            .build()
+            .unwrap();
+        pipeline.add_many([&mux, &sink]).unwrap();
+        gst::Element::link_many([&mux, &sink]).unwrap();
+        let sources: Vec<_> = [440.0, 880.0]
+            .into_iter()
+            .map(|frequency| {
+                gst::ElementFactory::make("audiotestsrc")
+                    .property("is-live", true)
+                    .property("freq", frequency)
+                    .build()
+                    .unwrap()
+            })
+            .collect();
+        let _ = mix_audio(&pipeline, &mux, &sources).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        pipeline.set_state(gst::State::Paused).unwrap();
+        pipeline.state(gst::ClockTime::from_seconds(3)).0.unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        pipeline.set_state(gst::State::Playing).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        for pad in mux.sink_pads() {
+            assert!(pad.send_event(gst::event::Eos::new()));
+        }
+        let bus = pipeline.bus().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(message) =
+                bus.pop_filtered(&[gst::MessageType::Eos, gst::MessageType::Error])
+            {
+                assert!(matches!(message.view(), gst::MessageView::Eos(_)));
+                break;
+            }
+            assert!(Instant::now() < deadline, "audio EOS never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        let path = output.finish().unwrap();
+
+        let pcm = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-vn", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"])
+            .output()
+            .unwrap();
+        assert!(pcm.status.success());
+        let samples: Vec<f64> = pcm
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes) as f64)
+            .collect();
+        let window = &samples[samples.len() / 2..];
+        for frequency in [440.0, 880.0] {
+            let (sin, cos) = window
+                .iter()
+                .enumerate()
+                .fold((0.0, 0.0), |(sin, cos), (i, s)| {
+                    let phase = std::f64::consts::TAU * frequency * i as f64 / 48000.0;
+                    (sin + s * phase.sin(), cos + s * phase.cos())
+                });
+            let amplitude = 2.0 * sin.hypot(cos) / window.len() as f64;
+            assert!(
+                amplitude > 0.1,
+                "mixed source {frequency}Hz missing: {amplitude}"
+            );
+        }
+    }
+}
