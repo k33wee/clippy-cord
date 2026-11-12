@@ -248,7 +248,7 @@ impl Source {
         self.pipeline.add_many([chain.upcast_ref(), &mux, &sink])?;
         gst::Element::link_many([chain.upcast_ref(), &mux, &sink])?;
         let mut elements = vec![chain.clone().upcast(), mux.clone(), sink.upcast()];
-        elements.extend(add_audio(&self.pipeline, &mux, audio)?);
+        elements.extend(add_audio(&self.pipeline, &mux, audio, gate)?);
         // Bring every branch element up to the pipeline's state BEFORE the tee
         // starts feeding it: CUDA negotiation fails if buffers arrive while
         // elements are still mid-transition.
@@ -280,13 +280,7 @@ impl Source {
         for pad in mux.sink_pads() {
             let is_audio = pad.name().starts_with("audio");
             let last_ns = Arc::new(AtomicU64::new(0));
-            let gate = gate.clone();
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                // Audio keeps flowing from the sources during pause (an idle
-                // mixer closes its output early) and is dropped here instead.
-                if is_audio && gate.load(Ordering::Acquire) {
-                    return gst::PadProbeReturn::Drop;
-                }
                 let Some(buffer) = info.buffer_mut() else {
                     return gst::PadProbeReturn::Ok;
                 };
@@ -412,6 +406,7 @@ fn add_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     devices: &[String],
+    gate: &Arc<AtomicBool>,
 ) -> Result<Vec<gst::Element>> {
     if devices.is_empty() {
         return Ok(Vec::new());
@@ -429,6 +424,22 @@ fn add_audio(
                 .context("Audio capture is unavailable. Install the GStreamer PulseAudio plugin.")
         })
         .collect::<Result<Vec<_>>>()?;
+    // Pause gate at the source pads, mirroring the video gate before the
+    // encoder: dropping inside the muxer's collected pads leaves its buffers
+    // half-consumed and floods the log with GStreamer criticals.
+    for source in &sources {
+        let gate = gate.clone();
+        source
+            .static_pad("src")
+            .context("Audio source has no output")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if gate.load(Ordering::Acquire) {
+                    gst::PadProbeReturn::Drop
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            });
+    }
     let mut added = mix_audio(pipeline, mux, &sources)?;
     added.extend(sources.iter().cloned());
     Ok(added)
