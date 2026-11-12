@@ -15,7 +15,7 @@ pub const CANDIDATES: &[Encoder] = &[
         factory: "nvh264enc",
         label: "NVIDIA NVENC · GPU conversion",
         conversion: "cudaupload ! cudaconvert ! video/x-raw(memory:CUDAMemory),format=NV12",
-        options: "preset=hp bitrate=12000 gop-size=60",
+        options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60",
         hardware: true,
     },
     Encoder {
@@ -43,7 +43,7 @@ pub const CANDIDATES: &[Encoder] = &[
         factory: "nvh264enc",
         label: "NVIDIA NVENC",
         conversion: "videoconvert n-threads=2 ! video/x-raw,format=NV12",
-        options: "preset=hp bitrate=12000 gop-size=60",
+        options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60",
         hardware: true,
     },
     Encoder {

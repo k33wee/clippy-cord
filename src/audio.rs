@@ -17,6 +17,16 @@ struct PulseSource {
     monitor_of_sink: Option<serde_json::Value>,
 }
 
+fn shorten(text: &str) -> String {
+    let mut chars = text.chars();
+    let short: String = chars.by_ref().take(42).collect();
+    if chars.next().is_some() {
+        format!("{short}...")
+    } else {
+        short
+    }
+}
+
 fn parse_sources(json: &str) -> Result<Vec<Source>> {
     let sources: Vec<PulseSource> =
         serde_json::from_str(json).context("Invalid audio device list")?;
@@ -36,21 +46,26 @@ fn parse_sources(json: &str) -> Result<Vec<Source>> {
                         }
                         _ => false,
                     });
-            let description = source
-                .description
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| source.name.clone());
+            let description = shorten(
+                &source
+                    .description
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| source.name.clone()),
+            );
             Source {
                 name: source.name,
+                // "Input/Output" hid the USB PnP microphone under a clipped
+                // speaker-monitor row with almost the same name.
                 label: format!(
                     "{} — {description}",
-                    if output { "Output" } else { "Input" }
+                    if output { "Speakers" } else { "Microphone" }
                 ),
                 output,
             }
         })
         .collect();
-    result.sort_by(|a, b| b.output.cmp(&a.output).then_with(|| a.label.cmp(&b.label)));
+    // Microphones first: they are the sources people come here to enable.
+    result.sort_by(|a, b| a.output.cmp(&b.output).then_with(|| a.label.cmp(&b.label)));
     Ok(result)
 }
 
@@ -90,7 +105,8 @@ mod tests {
             {"name":"mic", "description":"Duplicate"}
         ]"#).unwrap();
         assert_eq!(sources.len(), 3);
-        assert!(sources[0].output);
+        assert!(!sources[0].output);
+        assert!(sources.last().unwrap().output);
         assert_eq!(sources.iter().filter(|source| !source.output).count(), 2);
     }
 
@@ -99,7 +115,7 @@ mod tests {
         assert!(parse_sources("[]").unwrap().is_empty());
         assert_eq!(
             parse_sources(r#"[{"name":"mic"}]"#).unwrap()[0].label,
-            "Input — mic"
+            "Microphone — mic"
         );
         assert!(parse_sources("not json").is_err());
     }

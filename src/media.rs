@@ -122,6 +122,78 @@ fn rgba_frame(sample: &gst::Sample) -> Result<Snapshot> {
     })
 }
 
+impl Snapshot {
+    /// A display-sized copy. Crop math stays on the full `width`/`height`.
+    pub fn thumbnail(&self, max_width: u32) -> (u32, u32, Vec<u8>) {
+        let max_width = max_width.max(1);
+        if self.width <= max_width || self.width == 0 || self.height == 0 {
+            return (self.width, self.height, self.rgba.to_vec());
+        }
+        let width = max_width;
+        let height =
+            (u64::from(self.height) * u64::from(width) / u64::from(self.width)).max(1) as u32;
+        let mut out = vec![0u8; width as usize * height as usize * 4];
+        let src_w = self.width as usize;
+        for y in 0..height as usize {
+            let src_y = y * self.height as usize / height as usize;
+            for x in 0..width as usize {
+                let src_x = x * src_w / width as usize;
+                let si = (src_y * src_w + src_x) * 4;
+                let di = (y * width as usize + x) * 4;
+                if si + 4 <= self.rgba.len() {
+                    out[di..di + 4].copy_from_slice(&self.rgba[si..si + 4]);
+                }
+            }
+        }
+        (width, height, out)
+    }
+}
+
+/// Per-pad content clock. The first buffer seeds the clock at the shared
+/// video anchor (audio pads wait for it, since USB microphones can timestamp
+/// on the system monotonic clock, and keeping their raw first stamp imported
+/// a multi-minute offset into the file duration). Later buffers advance by
+/// the original timestamp delta clamped to real time, so a pause gap
+/// collapses instead of landing in the file.
+struct PadClock {
+    started: AtomicBool,
+    last_out: AtomicU64,
+    prev_orig: AtomicU64,
+}
+
+impl PadClock {
+    fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            last_out: AtomicU64::new(0),
+            prev_orig: AtomicU64::new(0),
+        }
+    }
+
+    /// Claims the first-buffer slot once; true only for the first caller.
+    fn take_started(&self) -> bool {
+        self.started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Seeds the clock at `base` and starts pacing from `orig`.
+    fn begin(&self, base: u64, orig: u64) {
+        self.last_out.store(base, Ordering::Release);
+        self.prev_orig.store(orig, Ordering::Release);
+    }
+
+    fn advance(&self, orig: u64) -> u64 {
+        let delta = orig
+            .saturating_sub(self.prev_orig.load(Ordering::Acquire))
+            .clamp(1_000_000, 50_000_000);
+        self.prev_orig.store(orig, Ordering::Release);
+        let next = self.last_out.load(Ordering::Acquire).saturating_add(delta);
+        self.last_out.store(next, Ordering::Release);
+        next
+    }
+}
+
 /// Builds pipewiresrc ! videoconvert ! tee with a preview appsink, plays until
 /// the first frame arrives, then parks the pipeline in PAUSED so the stream
 /// stays connected without spending CPU until recording begins.
@@ -134,6 +206,10 @@ pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
         .property("path", capture.node.to_string())
         .property("do-timestamp", true)
         .property("keepalive-time", 1000i32)
+        // Window streams are often DMA-BUFs. Without a copy, videoconvert
+        // accepts the caps and then never pushes a frame, so only monitor
+        // capture (usually already in system memory) appears to work.
+        .property("always-copy", true)
         .build()
         .context("PipeWire capture is unavailable. Install gstreamer1.0-pipewire.")?;
     let convert = gst::ElementFactory::make("videoconvert")
@@ -153,7 +229,7 @@ pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
         .context("Preview sink missing")?;
     let sample = appsink
         .try_pull_sample(gst::ClockTime::from_seconds(10))
-        .context("No frames arrived from the selected screen. Try choosing it again.")?;
+        .context("No frames arrived. If this is a window, leave it visible and choose it again. Minimized windows produce nothing.")?;
     let snapshot = rgba_frame(&sample)?;
     let source = Source {
         pipeline,
@@ -275,20 +351,19 @@ impl Source {
                 }
             }
         });
-        // Every muxer input is restamped onto a shared content clock: the
-        // video pad anchors it to its first frame's timestamp, the audio pads
-        // drop their short pre-roll and rebase onto the same anchor, and each
-        // later buffer advances by its ORIGINAL timestamp delta clamped to
-        // real time. Buffer duration fields misreport and made the audio
-        // clock run fast; anchors keep all tracks on one in-segment timeline
-        // (stamps below a pad's own segment stall collectpads), and the clamp
-        // collapses any paused interval to at most one step.
+        // Each muxer input keeps its first timestamp and then follows the
+        // original deltas, clamped so a pause cannot open a multi-second gap.
+        // Rebasing audio onto zero left it seconds ahead of video, whose first
+        // stamp has to stay put or the muxer segment stalls.
+        // Shared video anchor: video seeds it with its first frame's running
+        // time; audio pads drop pre-roll until it exists, then start at the
+        // same base so both tracks share one timeline no matter what clock
+        // each live source timestamps on.
         let anchor = Arc::new(AtomicU64::new(0));
         for pad in mux.sink_pads() {
             let is_audio = pad.name().starts_with("audio");
             let anchor = anchor.clone();
-            let last_ns = Arc::new(AtomicU64::new(0));
-            let prev_orig = Arc::new(AtomicU64::new(0));
+            let clock = Arc::new(PadClock::new());
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 // Take the buffer out of the probe info (owned): mutating
                 // through a shared reference silently fails on shared audio
@@ -300,31 +375,28 @@ impl Source {
                     info.data = Some(gst::PadProbeData::Buffer(buffer));
                     return gst::PadProbeReturn::Ok;
                 };
-                if is_audio && anchor.load(Ordering::Acquire) == 0 {
+                let anchor_now = anchor.load(Ordering::Acquire);
+                if is_audio && anchor_now == 0 {
                     // Pre-roll ahead of the first encoded video frame.
                     return gst::PadProbeReturn::Handled;
                 }
-                let previous = last_ns.load(Ordering::Acquire);
-                let next = if previous == 0 {
-                    if is_audio {
-                        // Rebase the first kept audio buffer onto the video
-                        // anchor; stamps stay positive and in-segment.
-                        orig.saturating_sub(anchor.load(Ordering::Acquire))
-                            .saturating_add(1)
+                let next = if clock.take_started() {
+                    let base = if is_audio {
+                        // Rebase onto the video timeline: USB microphones can
+                        // timestamp on the system monotonic clock, and keeping
+                        // their raw first stamp inflated the file by minutes.
+                        anchor_now.saturating_add(1)
                     } else {
                         anchor
                             .compare_exchange(0, orig, Ordering::AcqRel, Ordering::Acquire)
                             .ok();
                         orig
-                    }
+                    };
+                    clock.begin(base, orig);
+                    base
                 } else {
-                    let delta = orig
-                        .saturating_sub(prev_orig.load(Ordering::Acquire))
-                        .clamp(1_000_000, 50_000_000);
-                    previous.saturating_add(delta)
+                    clock.advance(orig)
                 };
-                prev_orig.store(orig, Ordering::Release);
-                last_ns.store(next, Ordering::Release);
                 let stamp = gst::ClockTime::from_nseconds(next);
                 let mut buffer = buffer;
                 {
@@ -795,6 +867,48 @@ pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_clock_keeps_tracks_together_and_drops_pause_gaps() {
+        let video = PadClock::new();
+        let audio = PadClock::new();
+        let anchor = AtomicU64::new(0);
+        // The video pad seeds the anchor with its first frame's running time
+        // (several seconds in for a real capture).
+        assert!(video.take_started());
+        anchor.store(7_489_000_000, Ordering::Release);
+        video.begin(7_489_000_000, 7_489_000_000);
+        assert_eq!(video.advance(7_522_333_333), 7_522_333_333);
+        // A USB microphone timestamping on the system monotonic clock still
+        // lands on the video timeline instead of inflating the file by
+        // minutes; only its pacing (deltas) is used.
+        assert!(audio.take_started());
+        audio.begin(
+            anchor.load(Ordering::Acquire).saturating_add(1),
+            68_400_000_000_000,
+        );
+        assert_eq!(audio.advance(68_400_020_000_000), 7_509_000_001);
+        // Four seconds of paused time collapse to one clamped step.
+        assert_eq!(video.advance(11_522_333_333), 7_572_333_333);
+    }
+
+    #[test]
+    fn thumbnail_shrinks_wide_frames_and_keeps_small_ones() {
+        let snapshot = Snapshot {
+            width: 4,
+            height: 2,
+            rgba: Arc::from(vec![
+                1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+            ]),
+        };
+        let (width, height, pixels) = snapshot.thumbnail(2);
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(pixels.len(), 8);
+        let (width, height, pixels) = snapshot.thumbnail(8);
+        assert_eq!((width, height), (4, 2));
+        assert_eq!(pixels.len(), snapshot.rgba.len());
+    }
 
     /// Full record path minus the portal: attach an encoder branch with mixed
     /// audio, pause, resume, stop, and validate the file with ffprobe.

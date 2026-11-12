@@ -55,6 +55,91 @@ fn partial_recordings(dir: &std::path::Path) -> Vec<PathBuf> {
 }
 
 #[tokio::test]
+#[ignore = "opens the desktop portal and records a short clip with a microphone"]
+async fn live_mic_recording_lands_on_the_video_timeline() {
+    // USB microphones timestamp on the system monotonic clock; a recording
+    // that keeps that base ended up minutes long (regression guard).
+    let capture = portal::select(portal::Mode::Screen)
+        .await
+        .unwrap()
+        .expect("portal approved");
+    let (source, snapshot) = tokio::task::spawn_blocking(move || media::open(capture))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sources = audio::discover().await.unwrap();
+    let selected: Vec<String> = sources
+        .iter()
+        .filter(|s| !s.output && s.label.to_lowercase().contains("usb pnp"))
+        .take(1)
+        .map(|s| s.name.clone())
+        .collect();
+    eprintln!("microphone selected: {selected:?} of {}", sources.len());
+    assert_eq!(selected.len(), 1, "USB PnP microphone not visible");
+
+    let output_dir = tempfile::tempdir().unwrap();
+    let destination: PathBuf = output_dir.path().join("clippy-cord-mic.mkv");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (names_tx, names_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            while let Some(event) = rx.recv().await {
+                let name = match event {
+                    media::Event::Ready(_) => "ready",
+                    media::Event::Started { .. } => "started",
+                    media::Event::Paused(_) => "paused",
+                    media::Event::Resumed(_) => "resumed",
+                    media::Event::Finished(_) => "finished",
+                    media::Event::Failed(error) => panic!("backend failed: {error}"),
+                };
+                eprintln!("EVENT {name}");
+                if names_tx.send(name).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+    let controller = media::spawn(tx);
+    expect_event(&names_rx, Duration::from_secs(120), "ready");
+    controller
+        .send(media::Command::Start {
+            source: std::sync::Arc::new(source),
+            destination: destination.clone(),
+            audio: selected,
+            crop: Selection::between((0.0, 0.0), (1.0, 1.0))
+                .pixels(snapshot.width, snapshot.height)
+                .unwrap(),
+        })
+        .unwrap();
+    expect_event(&names_rx, Duration::from_secs(30), "started");
+    std::thread::sleep(Duration::from_secs(6));
+    controller.send(media::Command::Stop).unwrap();
+    expect_event(&names_rx, Duration::from_secs(30), "finished");
+
+    assert!(destination.exists(), "final recording missing");
+    let _ = std::fs::copy(&destination, "/tmp/clippy-cord-mic-failed.mkv");
+    let metadata = ffprobe(&destination);
+    let streams = metadata["streams"].as_array().unwrap();
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "opus"),
+        "expected opus microphone track"
+    );
+    let duration: f64 = metadata["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse().ok())
+        .expect("ffprobe duration");
+    assert!(
+        (4.0..15.0).contains(&duration),
+        "duration {duration}s outside the 6s recording window; the microphone timestamp base leaked into the file"
+    );
+}
+
+#[tokio::test]
 #[ignore = "opens the desktop portal and records the real screen"]
 async fn live_portal_recording_with_pause_and_mixed_audio() {
     // Approve the portal dialog for one display when it appears.

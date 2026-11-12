@@ -250,11 +250,13 @@ impl Application for Applet {
                 match result {
                     Ok(Some((source, snapshot))) => {
                         self.source = Some(source);
-                        self.image = Some(iced::widget::image::Handle::from_rgba(
-                            snapshot.width,
-                            snapshot.height,
-                            snapshot.rgba.to_vec(),
-                        ));
+                        // The picker draws with normalized coordinates, so a
+                        // downscaled copy is enough; the full-resolution
+                        // snapshot stays for crop math only. A 3440x1440
+                        // RGBA handle is ~20 MB of texture per repaint.
+                        let (width, height, rgba) = snapshot.thumbnail(1200);
+                        self.image =
+                            Some(iced::widget::image::Handle::from_rgba(width, height, rgba));
                         self.crop = Selection::between((0.0, 0.0), (1.0, 1.0))
                             .pixels(snapshot.width, snapshot.height);
                         self.snapshot = Some(snapshot);
@@ -615,15 +617,15 @@ impl Applet {
         }
 
         if self.phase == Phase::Idle {
-            let mut modes = row().spacing(4);
+            // Full-width radio rows: a horizontal chip row overflows narrow
+            // panel popovers, which made the Window and Screen portion modes
+            // impossible to reach.
+            let mut modes = column().spacing(6);
             for mode in [Mode::Screen, Mode::Window, Mode::Region] {
-                let mode_button = if self.mode == mode {
-                    button::suggested(mode.label())
-                } else {
-                    button::standard(mode.label())
-                };
-                modes =
-                    modes.push(mode_button.on_press_maybe(editable.then_some(Message::Mode(mode))));
+                modes = modes.push(
+                    widget::radio(mode.label(), mode, Some(self.mode), Message::Mode)
+                        .width(Length::Fill),
+                );
             }
             let target_label = if let Some(crop) = self.crop {
                 format!("{} · {} × {}", self.mode.label(), crop.width, crop.height)
