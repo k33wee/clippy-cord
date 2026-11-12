@@ -264,53 +264,75 @@ impl Source {
         // Pause gate: discard raw frames before encoding while paused.
         chain_sink.add_probe(gst::PadProbeType::BUFFER, {
             let gate = gate.clone();
-            move |_, _| {
+            move |_, info| {
                 if gate.load(Ordering::Acquire) {
-                    gst::PadProbeReturn::Drop
+                    // Consume the buffer: a Drop return leaves the pad's mini
+                    // object half-referenced and trips unref assertions.
+                    info.data.take();
+                    gst::PadProbeReturn::Handled
                 } else {
                     gst::PadProbeReturn::Ok
                 }
             }
         });
-        // Every muxer input is restamped onto a free-running monotonic
-        // clock: Matroska stores presentation time only, so a content clock
-        // (one step per buffer) keeps files gap-free across pauses, encoder
-        // restarts, and live-source jitter. Audio buffers are also discarded
-        // while paused; raw video is dropped earlier, before encoding.
+        // Every muxer input is restamped onto a shared content clock: the
+        // video pad anchors it to its first frame's timestamp, the audio pads
+        // drop their short pre-roll and rebase onto the same anchor, and each
+        // later buffer advances by its ORIGINAL timestamp delta clamped to
+        // real time. Buffer duration fields misreport and made the audio
+        // clock run fast; anchors keep all tracks on one in-segment timeline
+        // (stamps below a pad's own segment stall collectpads), and the clamp
+        // collapses any paused interval to at most one step.
+        let anchor = Arc::new(AtomicU64::new(0));
         for pad in mux.sink_pads() {
             let is_audio = pad.name().starts_with("audio");
+            let anchor = anchor.clone();
             let last_ns = Arc::new(AtomicU64::new(0));
+            let prev_orig = Arc::new(AtomicU64::new(0));
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let Some(buffer) = info.buffer_mut() else {
+                // Take the buffer out of the probe info (owned): mutating
+                // through a shared reference silently fails on shared audio
+                // buffers and leaves the source timestamps in the file.
+                let Some(gst::PadProbeData::Buffer(buffer)) = info.data.take() else {
                     return gst::PadProbeReturn::Ok;
                 };
-                let step_ns = if is_audio {
-                    buffer
-                        .duration()
-                        .map(|duration| duration.nseconds())
-                        .filter(|ns| (1_000_000..100_000_000).contains(ns))
-                        .unwrap_or(10_000_000)
-                } else {
-                    buffer
-                        .duration()
-                        .map(|duration| duration.nseconds())
-                        .filter(|ns| (5_000_000..100_000_000).contains(ns))
-                        .unwrap_or(33_333_333)
+                let Some(orig) = buffer.pts().map(|pts| pts.nseconds()) else {
+                    info.data = Some(gst::PadProbeData::Buffer(buffer));
+                    return gst::PadProbeReturn::Ok;
                 };
-                let buffer = buffer.make_mut();
-                // Start from the first buffer's own timestamp so stamps stay
-                // inside the pad's segment (which begins at attach time); from
-                // then on, one step per buffer keeps the clock gap-free.
+                if is_audio && anchor.load(Ordering::Acquire) == 0 {
+                    // Pre-roll ahead of the first encoded video frame.
+                    return gst::PadProbeReturn::Handled;
+                }
                 let previous = last_ns.load(Ordering::Acquire);
                 let next = if previous == 0 {
-                    buffer.pts().map(|pts| pts.nseconds()).unwrap_or(step_ns)
+                    if is_audio {
+                        // Rebase the first kept audio buffer onto the video
+                        // anchor; stamps stay positive and in-segment.
+                        orig.saturating_sub(anchor.load(Ordering::Acquire))
+                            .saturating_add(1)
+                    } else {
+                        anchor
+                            .compare_exchange(0, orig, Ordering::AcqRel, Ordering::Acquire)
+                            .ok();
+                        orig
+                    }
                 } else {
-                    previous + step_ns
+                    let delta = orig
+                        .saturating_sub(prev_orig.load(Ordering::Acquire))
+                        .clamp(1_000_000, 50_000_000);
+                    previous.saturating_add(delta)
                 };
+                prev_orig.store(orig, Ordering::Release);
                 last_ns.store(next, Ordering::Release);
                 let stamp = gst::ClockTime::from_nseconds(next);
-                buffer.set_pts(Some(stamp));
-                buffer.set_dts(Some(stamp));
+                let mut buffer = buffer;
+                {
+                    let buffer = buffer.make_mut();
+                    buffer.set_pts(Some(stamp));
+                    buffer.set_dts(Some(stamp));
+                }
+                info.data = Some(gst::PadProbeData::Buffer(buffer));
                 gst::PadProbeReturn::Ok
             });
         }
@@ -432,11 +454,15 @@ fn add_audio(
         source
             .static_pad("src")
             .context("Audio source has no output")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                if gate.load(Ordering::Acquire) {
-                    gst::PadProbeReturn::Drop
-                } else {
-                    gst::PadProbeReturn::Ok
+            .add_probe(gst::PadProbeType::BUFFER, {
+                let gate = gate.clone();
+                move |_, info| {
+                    if gate.load(Ordering::Acquire) {
+                        info.data.take();
+                        gst::PadProbeReturn::Handled
+                    } else {
+                        gst::PadProbeReturn::Ok
+                    }
                 }
             });
     }

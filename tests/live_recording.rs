@@ -151,6 +151,8 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
     expect_event(&names_rx, Duration::from_secs(30), "finished");
 
     assert!(destination.exists(), "final recording missing");
+    // Keep a copy for post-mortem inspection when assertions below fail.
+    let _ = std::fs::copy(&destination, "/tmp/clippy-cord-live-failed.mkv");
     let metadata = ffprobe(&destination);
     let streams = metadata["streams"].as_array().unwrap();
     let video = streams
@@ -189,6 +191,7 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
         partial_recordings(output_dir.path()).is_empty(),
         "partial file must be gone after publishing"
     );
+    let _ = std::fs::remove_file("/tmp/clippy-cord-live-failed.mkv");
     eprintln!(
         "live recording OK: {}x{} h264+opus {duration}s (paused size {paused_size}B)",
         snapshot.width, snapshot.height
