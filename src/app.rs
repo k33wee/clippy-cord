@@ -57,6 +57,7 @@ impl Phase {
 pub enum Message {
     TogglePopup,
     Close(window::Id),
+    Surface(cosmic::surface::Action<Message>),
     Mode(Mode),
     SelectTarget,
     TargetReady(Result<Option<(Arc<media::Source>, media::Snapshot)>, String>),
@@ -210,6 +211,9 @@ impl Application for Applet {
                     self.open_popup()
                 };
             }
+            Message::Surface(action) => {
+                return cosmic::task::message(cosmic::Action::Surface(action));
+            }
             Message::Close(id) if self.picker == Some(id) => return self.cancel_region(),
             Message::Close(id) if self.popup == Some(id) => {
                 self.popup = None;
@@ -262,28 +266,63 @@ impl Application for Applet {
                         self.snapshot = Some(snapshot);
                         if self.mode == Mode::Region {
                             self.crop = None;
-                            let (id, open) = window::open(window::Settings {
-                                size: iced::Size::new(1000.0, 640.0),
-                                min_size: Some(iced::Size::new(480.0, 340.0)),
-                                exit_on_close_request: false,
-                                decorations: false,
-                                platform_specific: window::settings::PlatformSpecific {
-                                    application_id: Self::APP_ID.into(),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            });
-                            self.picker = Some(id);
-                            let title = self.set_window_title(
-                                "Choose a screen portion — Clippy Cord".into(),
-                                id,
-                            );
                             let close = self
                                 .popup
                                 .take()
                                 .map(destroy_popup)
                                 .unwrap_or_else(Task::none);
-                            return Task::batch([close, open.map(|_| cosmic::Action::None), title]);
+                            // In panel mode every plain window is created as a
+                            // panel-anchored surface and the picker ends up
+                            // squeezed into the panel strip. A layer shell
+                            // surface stretched over all four edges is the
+                            // standard full-screen selection overlay.
+                            let open = if self.standalone {
+                                let (id, open) = window::open(window::Settings {
+                                    size: iced::Size::new(1000.0, 640.0),
+                                    min_size: Some(iced::Size::new(480.0, 340.0)),
+                                    exit_on_close_request: false,
+                                    decorations: false,
+                                    platform_specific: window::settings::PlatformSpecific {
+                                        application_id: Self::APP_ID.into(),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                });
+                                self.picker = Some(id);
+                                Task::batch([
+                                    open.map(|_| cosmic::Action::None),
+                                    self.set_window_title(
+                                        "Choose a screen portion — Clippy Cord".into(),
+                                        id,
+                                    ),
+                                ])
+                            } else {
+                                let id = window::Id::unique();
+                                self.picker = Some(id);
+                                cosmic::task::message(cosmic::Action::Surface(
+                                    cosmic::surface::action::app_layer_shell::<Self>(
+                                        |_app: &Self| cosmic::surface::action::LiveSettings {
+                                            blur: Some(false),
+                                            ..Default::default()
+                                        },
+                                        move |_app: &mut Self| {
+                                            cosmic::iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings {
+                                                id,
+                                                layer: cosmic::cctk::sctk::shell::wlr_layer::Layer::Top,
+                                                keyboard_interactivity: cosmic::cctk::sctk::shell::wlr_layer::KeyboardInteractivity::Exclusive,
+                                                anchor: cosmic::cctk::sctk::shell::wlr_layer::Anchor::all(),
+                                                namespace: "clippy-cord-region-picker".to_string(),
+                                                exclusive_zone: -1,
+                                                ..Default::default()
+                                            }
+                                        },
+                                        Some(Box::new(|app: &Self| {
+                                            app.picker_view().map(cosmic::Action::App)
+                                        })),
+                                    ),
+                                ))
+                            };
+                            return close.chain(open);
                         }
                     }
                     Ok(None) => (),
@@ -299,7 +338,7 @@ impl Application for Applet {
                     self.crop = Some(crop);
                     self.image = None;
                     let id = self.picker.take().unwrap();
-                    return window::close(id).chain(self.reopen_popup());
+                    return self.close_picker(id).chain(self.reopen_popup());
                 }
             }
             Message::CancelRegion => return self.cancel_region(),
@@ -445,17 +484,11 @@ impl Application for Applet {
             _ => include_bytes!("../resources/recording.svg"),
         };
         let handle = widget::icon::from_svg_bytes(bytes).symbolic(self.phase == Phase::Idle);
-        let button = self
-            .core
+        self.core
             .applet
             .icon_button_from_handle(handle)
-            .on_press(Message::TogglePopup);
-        widget::tooltip(
-            button,
-            text::body(format!("Clippy Cord — {}", self.phase.label())),
-            widget::tooltip::Position::Bottom,
-        )
-        .into()
+            .on_press(Message::TogglePopup)
+            .into()
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
@@ -541,10 +574,20 @@ impl Applet {
         }
     }
 
+    fn close_picker(&self, id: window::Id) -> Task {
+        if self.standalone {
+            window::close(id)
+        } else {
+            cosmic::task::message(cosmic::Action::Surface(
+                cosmic::surface::action::destroy_layer_shell(id),
+            ))
+        }
+    }
+
     fn cancel_region(&mut self) -> Task {
         if let Some(id) = self.picker.take() {
             self.clear_target();
-            window::close(id).chain(self.reopen_popup())
+            self.close_picker(id).chain(self.reopen_popup())
         } else {
             Task::none()
         }
