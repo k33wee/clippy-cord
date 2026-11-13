@@ -43,12 +43,12 @@ impl Phase {
     fn label(self) -> &'static str {
         match self {
             Self::Idle => "Ready to record",
-            Self::Starting => "Starting recording…",
+            Self::Starting => "Starting recording...",
             Self::Recording => "Recording",
-            Self::Pausing => "Pausing…",
+            Self::Pausing => "Pausing...",
             Self::Paused => "Recording paused",
-            Self::Resuming => "Resuming…",
-            Self::Stopping => "Finishing your recording…",
+            Self::Resuming => "Resuming...",
+            Self::Stopping => "Finishing your recording...",
         }
     }
 }
@@ -292,7 +292,7 @@ impl Application for Applet {
                                 Task::batch([
                                     open.map(|_| cosmic::Action::None),
                                     self.set_window_title(
-                                        "Choose a screen portion — Clippy Cord".into(),
+                                        "Choose a screen portion - Clippy Cord".into(),
                                         id,
                                     ),
                                 ])
@@ -404,6 +404,11 @@ impl Application for Applet {
                 }
                 self.elapsed = Duration::ZERO;
                 self.resumed = Some(Instant::now());
+                // The popup would sit over the screen for the whole
+                // recording; the panel icon already carries the state.
+                if let Some(id) = self.popup.take() {
+                    return destroy_popup(id);
+                }
             }
             Message::Backend(media::Event::Paused(elapsed)) => {
                 self.phase = Phase::Paused;
@@ -446,6 +451,10 @@ impl Application for Applet {
                 let crop = self.crop.unwrap();
                 self.error = None;
                 self.saved = None;
+                // Otherwise the timer shows the previous recording's total
+                // while the encoder chain is being probed.
+                self.elapsed = Duration::ZERO;
+                self.resumed = None;
                 return self.send(
                     media::Command::Start {
                         source,
@@ -608,7 +617,13 @@ impl Applet {
                 ),
         );
 
-        if self.phase != Phase::Idle {
+        if self.phase == Phase::Starting {
+            content = content.push(text::body("Starting the encoder..."));
+        }
+        if matches!(
+            self.phase,
+            Phase::Recording | Phase::Paused | Phase::Pausing | Phase::Stopping
+        ) {
             let elapsed = self.elapsed
                 + self
                     .resumed
@@ -650,7 +665,7 @@ impl Applet {
                         .push(text::caption(
                             self.encoder
                                 .map(|encoder| encoder.label)
-                                .unwrap_or("Preparing capture and encoder…"),
+                                .unwrap_or("Preparing capture and encoder..."),
                         )),
                 )
                 .padding(16)
@@ -671,7 +686,7 @@ impl Applet {
                 );
             }
             let target_label = if let Some(crop) = self.crop {
-                format!("{} · {} × {}", self.mode.label(), crop.width, crop.height)
+                format!("{} - {} x {}", self.mode.label(), crop.width, crop.height)
             } else if self.picker.is_some() {
                 "Select a portion in the preview window".into()
             } else {
@@ -690,11 +705,11 @@ impl Applet {
                     .push(text::body(target_label))
                     .push(
                         button::standard(if self.choosing {
-                            "Waiting for your choice…"
+                            "Waiting for your choice..."
                         } else if self.source.is_some() {
-                            "Change selection…"
+                            "Change selection..."
                         } else {
-                            "Choose what to record…"
+                            "Choose what to record..."
                         })
                         .on_press_maybe(editable.then_some(Message::SelectTarget))
                         .width(Length::Fill),
@@ -705,7 +720,7 @@ impl Applet {
                 .push(row().align_y(Alignment::Center).spacing(8)
                     .push(text::caption_heading("Audio"))
                     .push(widget::Space::new().width(Length::Fill))
-                    .push(button::text(if self.audio_loading { "Loading…" } else { "Refresh" })
+                    .push(button::text(if self.audio_loading { "Loading..." } else { "Refresh" })
                         .on_press_maybe((editable && !self.audio_loading).then_some(Message::RefreshAudio))))
                 .push(text::caption("Select any combination of outputs and microphones.\nLeave all off for a silent recording."));
             let mut devices = column().spacing(8);
@@ -747,9 +762,9 @@ impl Applet {
                     ))
                     .push(
                         button::standard(if self.destination.is_some() {
-                            "Change file…"
+                            "Change file..."
                         } else {
-                            "Choose file…"
+                            "Choose file..."
                         })
                         .width(Length::Fill)
                         .on_press_maybe(editable.then_some(Message::ChooseFile)),
@@ -760,7 +775,7 @@ impl Applet {
                 content = content.push(text::caption(format!("Saving to {}", path.display())));
             }
             content = content.push(text::caption(format!(
-                "{} · {} audio source{}",
+                "{} - {} audio source{}",
                 self.mode.label(),
                 self.selected_audio.len(),
                 if self.selected_audio.len() == 1 {
@@ -790,7 +805,7 @@ impl Applet {
 
         let controls: Element<'_, Message> = match self.phase {
             Phase::Idle => button::suggested(if self.encoders.is_empty() && self.error.is_none() {
-                "Checking encoders…"
+                "Checking encoders..."
             } else {
                 "Start recording"
             })
@@ -827,9 +842,9 @@ impl Applet {
             content = content.push(text::caption(
                 if let Some(encoder) = self.encoders.first() {
                     if encoder.hardware {
-                        format!("{} · up to 30 fps", encoder.label)
+                        format!("{} - up to 30 fps", encoder.label)
                     } else {
-                        "Fast CPU encoding · up to 30 fps\nNo usable hardware encoder was found."
+                        "Fast CPU encoding - up to 30 fps\nNo usable hardware encoder was found."
                             .into()
                     }
                 } else {
@@ -868,7 +883,7 @@ impl Applet {
             .push(overlay);
         let dimensions = self
             .selected_crop()
-            .map(|crop| format!("{} × {} pixels", crop.width, crop.height))
+            .map(|crop| format!("{} x {} pixels", crop.width, crop.height))
             .unwrap_or_else(|| "Drag a rectangle over the part you want to record".into());
         container(
             column()

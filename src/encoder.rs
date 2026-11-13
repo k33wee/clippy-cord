@@ -13,14 +13,14 @@ pub struct Encoder {
 pub const CANDIDATES: &[Encoder] = &[
     Encoder {
         factory: "nvh264enc",
-        label: "NVIDIA NVENC · GPU conversion",
+        label: "NVIDIA NVENC - GPU conversion",
         conversion: "cudaupload ! cudaconvert ! video/x-raw(memory:CUDAMemory),format=NV12",
         options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60",
         hardware: true,
     },
     Encoder {
         factory: "vah264enc",
-        label: "VA-API · GPU conversion",
+        label: "VA-API - GPU conversion",
         conversion: "vapostproc ! video/x-raw(memory:VAMemory),format=NV12",
         options: "bitrate=12000 key-int-max=60",
         hardware: true,
@@ -48,7 +48,7 @@ pub const CANDIDATES: &[Encoder] = &[
     },
     Encoder {
         factory: "x264enc",
-        label: "CPU · fast fallback",
+        label: "CPU - fast fallback",
         conversion: "videoconvert n-threads=2 ! video/x-raw,format=I420",
         options: "speed-preset=ultrafast tune=zerolatency pass=qual quantizer=23 key-int-max=60 threads=2",
         hardware: false,

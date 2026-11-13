@@ -57,7 +57,7 @@ fn parse_sources(json: &str) -> Result<Vec<Source>> {
                 // "Input/Output" hid the USB PnP microphone under a clipped
                 // speaker-monitor row with almost the same name.
                 label: format!(
-                    "{} — {description}",
+                    "{} - {description}",
                     if output { "Speakers" } else { "Microphone" }
                 ),
                 output,
@@ -115,7 +115,7 @@ mod tests {
         assert!(parse_sources("[]").unwrap().is_empty());
         assert_eq!(
             parse_sources(r#"[{"name":"mic"}]"#).unwrap()[0].label,
-            "Microphone — mic"
+            "Microphone - mic"
         );
         assert!(parse_sources("not json").is_err());
     }

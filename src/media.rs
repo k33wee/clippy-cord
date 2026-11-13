@@ -604,6 +604,46 @@ struct Active {
     gate: Arc<AtomicBool>,
 }
 
+impl Source {
+    /// Stops the preview branch once recording begins. Converting every
+    /// BGRA frame to RGBA for an unused preview is most of the applet's
+    /// CPU cost during a recording.
+    fn drop_preview(&self, keep: &gst::Pad) {
+        for pad in self.tee.src_pads() {
+            if pad == *keep {
+                continue;
+            }
+            let Some(peer) = pad.peer() else {
+                continue;
+            };
+            // Block the pad so the streaming thread cannot push through the
+            // unlink, then detach and park the branch; releasing the request
+            // pad wakes the blocked thread. Canonical dynamic-pipeline
+            // teardown for tee branches.
+            let _ = pad.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+                gst::PadProbeReturn::Ok
+            });
+            let _ = pad.unlink(&peer);
+            let mut element = peer
+                .parent()
+                .and_then(|p| p.downcast::<gst::Element>().ok());
+            while let Some(current) = element {
+                let is_pipeline_child = current
+                    .parent()
+                    .is_some_and(|p| p.downcast_ref::<gst::Pipeline>().is_some());
+                if is_pipeline_child {
+                    let _ = current.set_state(gst::State::Ready);
+                    break;
+                }
+                element = current
+                    .parent()
+                    .and_then(|p| p.downcast::<gst::Element>().ok());
+            }
+            self.tee.release_request_pad(&pad);
+        }
+    }
+}
+
 impl Active {
     fn start(
         source: Arc<Source>,
@@ -623,6 +663,7 @@ impl Active {
             })();
             match attempt {
                 Ok(branch) => {
+                    source.drop_preview(&branch.tee_pad);
                     return Ok((
                         Self {
                             source,

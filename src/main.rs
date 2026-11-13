@@ -7,9 +7,9 @@ fn main() -> cosmic::iced::Result {
             "--standalone" => standalone = true,
             "--help" | "-h" => {
                 println!(
-                    "Clippy Cord — focused screen recording for COSMIC\n\n\
+                    "Clippy Cord - focused screen recording for COSMIC\n\n\
                      Usage: cosmic-applet-clippy-cord [--standalone]\n\n\
-                     Add Clippy Cord in COSMIC Settings → Desktop → Panel → Applets.\n\
+                     Add Clippy Cord in COSMIC Settings -> Desktop -> Panel -> Applets.\n\
                      Without a panel host, a regular recording window opens instead."
                 );
                 return Ok(());
