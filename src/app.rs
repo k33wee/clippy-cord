@@ -1,6 +1,6 @@
 mod style;
+mod view;
 
-use self::style as button;
 use std::{
     collections::HashSet,
     path::PathBuf,
@@ -11,8 +11,8 @@ use std::{
 use cosmic::{
     Application, Element,
     app::ApplicationExt,
-    iced::{self, Alignment, Length, Subscription, window},
-    widget::{self, container, text},
+    iced::{self, Subscription, window},
+    widget::{self, container},
 };
 use futures_util::SinkExt;
 
@@ -22,7 +22,6 @@ use crate::{
     geometry::{Crop, Selection},
     media,
     portal::{self, Mode},
-    region,
 };
 
 type Task = cosmic::app::Task<Message>;
@@ -53,13 +52,22 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Home,
+    Capture,
+    Audio,
+    Settings,
+    About,
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     TogglePopup,
     Close(window::Id),
     Surface(cosmic::surface::Action<Message>),
     Mode(Mode),
-    SelectTarget,
     TargetReady(Result<Option<(Arc<media::Source>, media::Snapshot)>, String>),
     RegionSelected(Selection),
     ConfirmRegion,
@@ -77,12 +85,30 @@ pub enum Message {
     Stop,
     Tick,
     DismissError,
+    ToggleViaIpc,
+    ShortcutUnfocused(window::Id),
+    ShortcutUnfocusSettled(u64),
+    DismissShortcut,
+    ShowCapture,
+    ShowAudio,
+    ShowSettings,
+    ShowAbout,
+    ShowHome,
+    OpenLink(&'static str),
+    LinkOpened,
 }
 
 pub struct Applet {
     core: cosmic::Core,
     standalone: bool,
     popup: Option<window::Id>,
+    /// Centered layer surface opened by the keyboard shortcut.
+    shortcut: Option<window::Id>,
+    /// Portal dialogs cannot sit under that layer, so it is closed and restored.
+    restore_shortcut: bool,
+    /// Bumped when the shortcut is toggled or closed, so a late unfocus
+    /// cannot reopen the race against `--toggle`.
+    shortcut_epoch: u64,
     picker: Option<window::Id>,
     mode: Mode,
     source: Option<Arc<media::Source>>,
@@ -105,6 +131,10 @@ pub struct Applet {
     error: Option<String>,
     saved: Option<PathBuf>,
     closing: bool,
+    page: Page,
+    /// Start opened the portal. Recording begins when that choice is ready,
+    /// instead of waiting for a second button press.
+    pending_start: bool,
 }
 
 impl Application for Applet {
@@ -128,6 +158,9 @@ impl Application for Applet {
             core,
             standalone,
             popup: None,
+            shortcut: None,
+            restore_shortcut: false,
+            shortcut_epoch: 0,
             picker: None,
             mode: Mode::Screen,
             source: None,
@@ -150,6 +183,8 @@ impl Application for Applet {
             error: None,
             saved: None,
             closing: false,
+            page: Page::Home,
+            pending_start: false,
         };
         let main = app.core.main_window_id().unwrap_or(window::Id::RESERVED);
         let title = app.set_window_title("Clippy Cord".into(), main);
@@ -186,7 +221,7 @@ impl Application for Applet {
                 },
             )
         });
-        let mut subscriptions = vec![backend];
+        let mut subscriptions = vec![backend, crate::ipc::toggle_watcher()];
         if self.resumed.is_some() {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
@@ -198,6 +233,25 @@ impl Application for Applet {
                 }) => Some(Message::CancelRegion),
                 _ => None,
             }));
+        } else if self.page != Page::Home {
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::ShowHome),
+                _ => None,
+            }));
+        } else if self.shortcut.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::DismissShortcut),
+                _ => None,
+            }));
+        }
+        if self.shortcut.is_some() {
+            subscriptions.push(iced::event::listen_with(shortcut_surface_event));
         }
         Subscription::batch(subscriptions)
     }
@@ -205,11 +259,42 @@ impl Application for Applet {
     fn update(&mut self, message: Message) -> Task {
         match message {
             Message::TogglePopup if !self.standalone => {
+                if self.shortcut.is_some() {
+                    return self.close_shortcut();
+                }
                 return if let Some(id) = self.popup.take() {
                     destroy_popup(id)
                 } else {
                     self.open_popup()
                 };
+            }
+            Message::ToggleViaIpc if !self.standalone && self.picker.is_none() => {
+                // A keybinding can unfocus the card before this message arrives.
+                // Drop that pending close so the toggle itself decides.
+                self.shortcut_epoch = self.shortcut_epoch.wrapping_add(1);
+                if self.shortcut.is_some() || self.popup.is_some() {
+                    return self.close_foreground();
+                }
+                return self.open_shortcut();
+            }
+            Message::DismissShortcut => return self.close_shortcut(),
+            Message::ShortcutUnfocused(id)
+                if self.shortcut == Some(id) && !self.choosing && self.picker.is_none() =>
+            {
+                self.shortcut_epoch = self.shortcut_epoch.wrapping_add(1);
+                let epoch = self.shortcut_epoch;
+                return cosmic::task::future(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    Message::ShortcutUnfocusSettled(epoch)
+                });
+            }
+            Message::ShortcutUnfocusSettled(epoch)
+                if epoch == self.shortcut_epoch
+                    && self.shortcut.is_some()
+                    && !self.choosing
+                    && self.picker.is_none() =>
+            {
+                return self.close_shortcut();
             }
             Message::Surface(action) => {
                 return cosmic::task::message(cosmic::Action::Surface(action));
@@ -228,26 +313,9 @@ impl Application for Applet {
             }
             Message::Mode(mode) if self.editable() && mode != self.mode => {
                 self.clear_target();
+                self.pending_start = false;
                 self.mode = mode;
                 self.saved = None;
-            }
-            Message::SelectTarget if self.editable() => {
-                self.clear_target();
-                self.choosing = true;
-                self.error = None;
-                let mode = self.mode;
-                return cosmic::task::future(async move {
-                    let result = async {
-                        let Some(capture) = portal::select(mode).await? else {
-                            return anyhow::Ok(None);
-                        };
-                        let opened =
-                            tokio::task::spawn_blocking(move || media::open(capture)).await??;
-                        anyhow::Ok(Some((Arc::new(opened.0), opened.1)))
-                    }
-                    .await;
-                    Message::TargetReady(result.map_err(|error| format!("{error:#}")))
-                });
             }
             Message::TargetReady(result) => {
                 self.choosing = false;
@@ -317,16 +385,24 @@ impl Application for Applet {
                                             }
                                         },
                                         Some(Box::new(|app: &Self| {
-                                            app.picker_view().map(cosmic::Action::App)
+                                            view::picker(app).map(cosmic::Action::App)
                                         })),
                                     ),
                                 ))
                             };
                             return close.chain(open);
                         }
+                        let task = self.reopen_popup();
+                        if self.take_pending_start() {
+                            return task.chain(self.begin_recording());
+                        }
+                        return task;
                     }
-                    Ok(None) => (),
-                    Err(error) => self.error = Some(error),
+                    Ok(None) => self.pending_start = false,
+                    Err(error) => {
+                        self.pending_start = false;
+                        self.error = Some(error);
+                    }
                 }
                 return self.reopen_popup();
             }
@@ -338,20 +414,24 @@ impl Application for Applet {
                     self.crop = Some(crop);
                     self.image = None;
                     let id = self.picker.take().unwrap();
-                    return self.close_picker(id).chain(self.reopen_popup());
+                    let task = self.close_picker(id).chain(self.reopen_popup());
+                    if self.take_pending_start() {
+                        return task.chain(self.begin_recording());
+                    }
+                    return task;
                 }
             }
             Message::CancelRegion => return self.cancel_region(),
             Message::ChooseFile if self.editable() => {
                 self.choosing = true;
                 self.error = None;
-                return cosmic::task::future(async {
+                return self.suspend_shortcut().chain(cosmic::task::future(async {
                     Message::FileChosen(
                         portal::choose_file()
                             .await
                             .map_err(|error| format!("{error:#}")),
                     )
-                });
+                }));
             }
             Message::FileChosen(result) => {
                 self.choosing = false;
@@ -399,6 +479,7 @@ impl Application for Applet {
             Message::Backend(media::Event::Ready(encoders)) => self.encoders = encoders,
             Message::Backend(media::Event::Started { encoder }) => {
                 self.encoder = Some(encoder);
+                self.page = Page::Home;
                 if !self.closing {
                     self.phase = Phase::Recording;
                 }
@@ -406,9 +487,8 @@ impl Application for Applet {
                 self.resumed = Some(Instant::now());
                 // The popup would sit over the screen for the whole
                 // recording; the panel icon already carries the state.
-                if let Some(id) = self.popup.take() {
-                    return destroy_popup(id);
-                }
+                self.restore_shortcut = false;
+                return self.close_foreground();
             }
             Message::Backend(media::Event::Paused(elapsed)) => {
                 self.phase = Phase::Paused;
@@ -422,6 +502,7 @@ impl Application for Applet {
             }
             Message::Backend(media::Event::Finished(path)) => {
                 self.phase = Phase::Idle;
+                self.page = Page::Home;
                 self.resumed = None;
                 self.clear_target();
                 self.destination = None;
@@ -433,49 +514,18 @@ impl Application for Applet {
             Message::Backend(media::Event::Failed(error)) => {
                 eprintln!("Recording failed: {error}");
                 self.phase = Phase::Idle;
+                self.page = Page::Home;
+                self.pending_start = false;
                 self.resumed = None;
                 self.clear_target();
                 self.error = Some(error);
                 // A close request must not discard a recovery/error message.
                 self.closing = false;
             }
-            Message::Start if self.can_start() => {
-                let request_audio = self
-                    .sources
-                    .iter()
-                    .filter(|source| self.selected_audio.contains(&source.name))
-                    .map(|source| source.name.clone())
-                    .collect();
-                let source = self.source.as_ref().unwrap().clone();
-                let destination = match &self.destination {
-                    Some(path) => path.clone(),
-                    None => self.auto_destination(),
-                };
-                // Mix at the rate the selected devices actually run at; the
-                // server default (and a sane fallback) covers the rest.
-                let sample_rate = self
-                    .sources
-                    .iter()
-                    .filter(|source| self.selected_audio.contains(&source.name))
-                    .find_map(|source| source.rate)
-                    .unwrap_or(48000);
-                let crop = self.crop.unwrap();
-                self.error = None;
-                self.saved = None;
-                // Otherwise the timer shows the previous recording's total
-                // while the encoder chain is being probed.
-                self.elapsed = Duration::ZERO;
-                self.resumed = None;
-                return self.send(
-                    media::Command::Start {
-                        source,
-                        destination,
-                        audio: request_audio,
-                        crop,
-                        sample_rate,
-                    },
-                    Phase::Starting,
-                );
+            Message::Start if self.can_begin() => {
+                self.pending_start = true;
+                self.page = Page::Home;
+                return self.suspend_shortcut().chain(self.select_target());
             }
             Message::Pause if self.phase == Phase::Recording => {
                 return self.send(media::Command::Pause, Phase::Pausing);
@@ -487,7 +537,25 @@ impl Application for Applet {
                 return self.send(media::Command::Stop, Phase::Stopping);
             }
             Message::DismissError => self.error = None,
-            Message::Tick => (),
+            Message::ShowCapture => self.page = Page::Capture,
+            Message::ShowAudio => self.page = Page::Audio,
+            Message::ShowSettings => self.page = Page::Settings,
+            Message::ShowAbout => self.page = Page::About,
+            Message::ShowHome => self.page = Page::Home,
+            Message::OpenLink(url) => {
+                return cosmic::task::future(async move {
+                    match tokio::process::Command::new("xdg-open")
+                        .arg(url)
+                        .status()
+                        .await
+                    {
+                        Ok(status) if status.success() => {}
+                        result => eprintln!("Could not open link: {result:?}"),
+                    }
+                    Message::LinkOpened
+                });
+            }
+            Message::LinkOpened | Message::Tick => (),
             _ => (),
         }
         Task::none()
@@ -495,7 +563,7 @@ impl Application for Applet {
 
     fn view(&self) -> Element<'_, Message> {
         if self.standalone {
-            return container(self.controls())
+            return container(view::popup(self))
                 .class(cosmic::theme::Container::WindowBackground)
                 .into();
         }
@@ -514,14 +582,17 @@ impl Application for Applet {
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
         if self.picker == Some(id) {
-            return self.picker_view();
+            return view::picker(self);
+        }
+        if self.shortcut == Some(id) {
+            return view::shortcut(self);
         }
         if self.standalone {
-            container(self.controls())
+            container(view::popup(self))
                 .class(cosmic::theme::Container::WindowBackground)
                 .into()
         } else {
-            self.core.applet.popup_container(self.controls()).into()
+            self.core.applet.popup_container(view::popup(self)).into()
         }
     }
 
@@ -539,13 +610,21 @@ impl Applet {
         self.phase == Phase::Idle && !self.choosing && self.picker.is_none()
     }
 
-    fn can_start(&self) -> bool {
+    fn can_begin(&self) -> bool {
         self.editable()
-            && self.source.is_some()
-            && self.crop.is_some()
             && self.controller.is_some()
             && !self.encoders.is_empty()
             && !self.audio_loading
+    }
+
+    fn can_start(&self) -> bool {
+        self.can_begin() && self.source.is_some() && self.crop.is_some()
+    }
+
+    fn take_pending_start(&mut self) -> bool {
+        let pending = self.pending_start;
+        self.pending_start = false;
+        pending && self.can_start()
     }
 
     /// A ready-to-use destination in Videos with a timestamped name, bumped
@@ -592,25 +671,100 @@ impl Applet {
     }
 
     fn open_popup(&mut self) -> Task {
+        if self.phase != Phase::Idle {
+            self.page = Page::Home;
+        }
         let id = window::Id::unique();
         self.popup = Some(id);
+        self.restore_shortcut = false;
         cosmic::surface::surface_task(cosmic::surface::action::app_popup::<Self>(
             |_| Default::default(),
             move |app| {
                 let parent = app.core.main_window_id().unwrap_or(window::Id::RESERVED);
                 app.core
                     .applet
-                    .get_popup_settings(parent, id, Some((440, 760)), None, None)
+                    .get_popup_settings(parent, id, Some((440, 620)), None, None)
             },
             None,
         ))
     }
 
     fn reopen_popup(&mut self) -> Task {
-        if !self.standalone && self.popup.is_none() {
-            self.open_popup()
+        if self.standalone || self.popup.is_some() || self.shortcut.is_some() {
+            return Task::none();
+        }
+        if self.restore_shortcut {
+            self.restore_shortcut = false;
+            self.open_shortcut()
         } else {
-            Task::none()
+            self.open_popup()
+        }
+    }
+
+    fn open_shortcut(&mut self) -> Task {
+        if self.phase != Phase::Idle {
+            self.page = Page::Home;
+        }
+        let id = window::Id::unique();
+        self.shortcut = Some(id);
+        cosmic::task::message(cosmic::Action::Surface(
+            cosmic::surface::action::app_layer_shell::<Self>(
+                |_app: &Self| cosmic::surface::action::LiveSettings {
+                    blur: Some(false),
+                    ..Default::default()
+                },
+                move |_app: &mut Self| {
+                    cosmic::iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings {
+                        id,
+                        layer: cosmic::cctk::sctk::shell::wlr_layer::Layer::Top,
+                        keyboard_interactivity:
+                            cosmic::cctk::sctk::shell::wlr_layer::KeyboardInteractivity::OnDemand,
+                        // An empty anchor centers the surface on the active screen.
+                        anchor: cosmic::cctk::sctk::shell::wlr_layer::Anchor::empty(),
+                        namespace: "clippy-cord".to_string(),
+                        exclusive_zone: 0,
+                        size: Some((
+                            Some(view::SHORTCUT_WIDTH),
+                            Some(view::SHORTCUT_HEIGHT),
+                        )),
+                        ..Default::default()
+                    }
+                },
+                Some(Box::new(|app: &Self| {
+                    view::shortcut(app).map(cosmic::Action::App)
+                })),
+            ),
+        ))
+    }
+
+    fn close_shortcut(&mut self) -> Task {
+        self.restore_shortcut = false;
+        self.shortcut
+            .take()
+            .map(destroy_layer)
+            .unwrap_or_else(Task::none)
+    }
+
+    /// Hide the centered surface while a portal dialog is open, then bring it back.
+    fn suspend_shortcut(&mut self) -> Task {
+        if self.shortcut.is_none() {
+            return Task::none();
+        }
+        self.restore_shortcut = true;
+        self.shortcut
+            .take()
+            .map(destroy_layer)
+            .unwrap_or_else(Task::none)
+    }
+
+    fn close_foreground(&mut self) -> Task {
+        let popup = self.popup.take().map(destroy_popup);
+        let shortcut = self.shortcut.take().map(destroy_layer);
+        self.restore_shortcut = false;
+        match (popup, shortcut) {
+            (Some(popup), Some(shortcut)) => popup.chain(shortcut),
+            (Some(task), None) | (None, Some(task)) => task,
+            (None, None) => Task::none(),
         }
     }
 
@@ -626,6 +780,7 @@ impl Applet {
 
     fn cancel_region(&mut self) -> Task {
         if let Some(id) = self.picker.take() {
+            self.pending_start = false;
             self.clear_target();
             self.close_picker(id).chain(self.reopen_popup())
         } else {
@@ -633,332 +788,88 @@ impl Applet {
         }
     }
 
-    fn controls(&self) -> Element<'_, Message> {
-        let editable = self.editable();
-        let mut content = column().spacing(16).width(Length::Fill).push(
-            row()
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .push(widget::icon::from_name("media-record-symbolic").size(24))
-                .push(
-                    column()
-                        .spacing(2)
-                        .push(text::heading("Clippy Cord"))
-                        .push(text::caption("Just your screen. Just what you need.")),
-                ),
-        );
-
-        if self.phase == Phase::Starting {
-            content = content.push(text::body("Starting the encoder..."));
-        }
-        if matches!(
-            self.phase,
-            Phase::Recording | Phase::Paused | Phase::Pausing | Phase::Stopping
-        ) {
-            let elapsed = self.elapsed
-                + self
-                    .resumed
-                    .map(|instant| instant.elapsed())
-                    .unwrap_or_default();
-            let seconds = elapsed.as_secs();
-            let time = if seconds >= 3600 {
-                format!(
-                    "{:02}:{:02}:{:02}",
-                    seconds / 3600,
-                    seconds / 60 % 60,
-                    seconds % 60
-                )
-            } else {
-                format!("{:02}:{:02}", seconds / 60, seconds % 60)
-            };
-            content = content.push(
-                container(
-                    column()
-                        .spacing(8)
-                        .push(
-                            row()
-                                .spacing(10)
-                                .align_y(Alignment::Center)
-                                .push(
-                                    widget::icon::from_svg_bytes(
-                                        if matches!(self.phase, Phase::Paused | Phase::Pausing) {
-                                            include_bytes!("../resources/paused.svg").as_slice()
-                                        } else {
-                                            include_bytes!("../resources/recording.svg").as_slice()
-                                        },
-                                    )
-                                    .icon()
-                                    .size(24),
-                                )
-                                .push(text::heading(self.phase.label())),
-                        )
-                        .push(widget::text(time).size(40))
-                        .push(text::caption(
-                            self.encoder
-                                .map(|encoder| encoder.label)
-                                .unwrap_or("Preparing capture and encoder..."),
-                        )),
-                )
-                .padding(16)
-                .width(Length::Fill)
-                .class(cosmic::theme::Container::Card),
-            );
-        }
-
-        if self.phase == Phase::Idle {
-            // Full-width radio rows: a horizontal chip row overflows narrow
-            // panel popovers, which made the Window and Screen portion modes
-            // impossible to reach.
-            let mut modes = column().spacing(6);
-            for mode in [Mode::Screen, Mode::Window, Mode::Region] {
-                modes = modes.push(
-                    widget::radio(mode.label(), mode, Some(self.mode), Message::Mode)
-                        .width(Length::Fill),
-                );
+    fn select_target(&mut self) -> Task {
+        self.clear_target();
+        self.choosing = true;
+        self.error = None;
+        let mode = self.mode;
+        cosmic::task::future(async move {
+            let result = async {
+                let Some(capture) = portal::select(mode).await? else {
+                    return anyhow::Ok(None);
+                };
+                let opened = tokio::task::spawn_blocking(move || media::open(capture)).await??;
+                anyhow::Ok(Some((Arc::new(opened.0), opened.1)))
             }
-            let target_label = if let Some(crop) = self.crop {
-                format!("{} - {} x {}", self.mode.label(), crop.width, crop.height)
-            } else if self.picker.is_some() {
-                "Select a portion in the preview window".into()
-            } else {
-                match self.mode {
-                    Mode::Screen => "Choose the display to record",
-                    Mode::Window => "Choose one window to record",
-                    Mode::Region => "Choose a display, then drag a rectangle",
-                }
-                .into()
-            };
-            content = content.push(
-                column()
-                    .spacing(10)
-                    .push(text::caption_heading("Capture"))
-                    .push(modes)
-                    .push(text::body(target_label))
-                    .push(
-                        button::standard(if self.choosing {
-                            "Waiting for your choice..."
-                        } else if self.source.is_some() {
-                            "Change selection..."
-                        } else {
-                            "Choose what to record..."
-                        })
-                        .on_press_maybe(editable.then_some(Message::SelectTarget))
-                        .width(Length::Fill),
-                    ),
-            );
-
-            let mut audio_section = column().spacing(8)
-                .push(row().align_y(Alignment::Center).spacing(8)
-                    .push(text::caption_heading("Audio"))
-                    .push(widget::Space::new().width(Length::Fill))
-                    .push(button::text(if self.audio_loading { "Loading..." } else { "Refresh" })
-                        .on_press_maybe((editable && !self.audio_loading).then_some(Message::RefreshAudio))))
-                .push(text::caption("Select any combination of outputs and microphones.\nLeave all off for a silent recording."));
-            let mut devices = column().spacing(8);
-            for source in &self.sources {
-                let name = source.name.clone();
-                let mut checkbox = widget::checkbox(self.selected_audio.contains(&name))
-                    .label(source.label.clone());
-                if editable {
-                    checkbox =
-                        checkbox.on_toggle(move |value| Message::AudioToggled(name.clone(), value));
-                }
-                devices = devices.push(checkbox);
-            }
-            if self.sources.is_empty() && !self.audio_loading {
-                devices = devices.push(text::caption(
-                    "No audio devices found. Silent recording is still available.",
-                ));
-            }
-            audio_section = audio_section.push(
-                container(widget::scrollable(devices))
-                    .height(Length::Shrink)
-                    .max_height(140),
-            );
-            if let Some(error) = &self.audio_error {
-                audio_section = audio_section.push(text::caption(error));
-            }
-            content = content.push(audio_section);
-            content = content.push(
-                column()
-                    .spacing(8)
-                    .push(text::caption_heading("Save to"))
-                    .push(text::caption(
-                        self.destination
-                            .as_ref()
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "Videos/Clippy Cord {}.mp4 (automatic)",
-                                    chrono::Local::now().format("%Y-%m-%d %H-%M-%S")
-                                )
-                            }),
-                    ))
-                    .push(
-                        button::standard("Change file...")
-                            .width(Length::Fill)
-                            .on_press_maybe(editable.then_some(Message::ChooseFile)),
-                    ),
-            );
-        } else {
-            if let Some(path) = &self.destination {
-                content = content.push(text::caption(format!("Saving to {}", path.display())));
-            }
-            content = content.push(text::caption(format!(
-                "{} - {} audio source{}",
-                self.mode.label(),
-                self.selected_audio.len(),
-                if self.selected_audio.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            )));
-        }
-
-        if let Some(error) = &self.error {
-            content = content.push(
-                container(
-                    column()
-                        .spacing(8)
-                        .push(text::body(error))
-                        .push(button::text("Dismiss").on_press(Message::DismissError)),
-                )
-                .padding(12)
-                .width(Length::Fill)
-                .class(cosmic::theme::Container::Card),
-            );
-        }
-        if let Some(path) = &self.saved {
-            content = content.push(text::body(format!("Recording saved\n{}", path.display())));
-        }
-
-        let controls: Element<'_, Message> = match self.phase {
-            Phase::Idle => button::suggested(if self.encoders.is_empty() && self.error.is_none() {
-                "Checking encoders..."
-            } else {
-                "Start recording"
-            })
-            .on_press_maybe(self.can_start().then_some(Message::Start))
-            .width(Length::Fill)
-            .into(),
-            Phase::Recording | Phase::Paused => row()
-                .spacing(8)
-                .push(
-                    button::standard(if self.phase == Phase::Paused {
-                        "Resume"
-                    } else {
-                        "Pause"
-                    })
-                    .on_press(if self.phase == Phase::Paused {
-                        Message::Resume
-                    } else {
-                        Message::Pause
-                    })
-                    .width(Length::Fill),
-                )
-                .push(
-                    button::destructive("Stop & save")
-                        .on_press(Message::Stop)
-                        .width(Length::Fill),
-                )
-                .into(),
-            _ => button::standard(self.phase.label())
-                .width(Length::Fill)
-                .into(),
-        };
-        content = content.push(controls);
-        if self.phase == Phase::Idle {
-            content = content.push(text::caption(
-                if let Some(encoder) = self.encoders.first() {
-                    if encoder.hardware {
-                        format!("{} - up to 30 fps", encoder.label)
-                    } else {
-                        "Fast CPU encoding - up to 30 fps\nNo usable hardware encoder was found."
-                            .into()
-                    }
-                } else {
-                    "Hardware encoding is used whenever available.".into()
-                },
-            ));
-        }
-        container(widget::scrollable(content).height(Length::Fill))
-            .padding(20)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    fn picker_view(&self) -> Element<'_, Message> {
-        let Some(snapshot) = &self.snapshot else {
-            return text::body("No screen selected").into();
-        };
-        let Some(image) = &self.image else {
-            return text::body("No preview available").into();
-        };
-        let overlay = widget::canvas(region::Picker {
-            width: snapshot.width,
-            height: snapshot.height,
-            selection: self.selection,
+            .await;
+            Message::TargetReady(result.map_err(|error| format!("{error:#}")))
         })
-        .width(Length::Fill)
-        .height(Length::Fill);
-        let picker = iced::widget::Stack::new()
-            .push(
-                widget::image(image.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Contain),
-            )
-            .push(overlay);
-        let dimensions = self
-            .selected_crop()
-            .map(|crop| format!("{} x {} pixels", crop.width, crop.height))
-            .unwrap_or_else(|| "Drag a rectangle over the part you want to record".into());
-        container(
-            column()
-                .spacing(12)
-                .push(
-                    widget::header_bar()
-                        .title("Choose a screen portion")
-                        .on_close(Message::CancelRegion),
-                )
-                .push(text::caption(
-                    "This is a still preview. Nothing is being recorded yet.",
-                ))
-                .push(picker)
-                .push(
-                    row()
-                        .spacing(12)
-                        .align_y(Alignment::Center)
-                        .push(text::body(dimensions))
-                        .push(widget::Space::new().width(Length::Fill))
-                        .push(button::standard("Cancel").on_press(Message::CancelRegion))
-                        .push(
-                            button::suggested("Use selection").on_press_maybe(
-                                self.selected_crop().map(|_| Message::ConfirmRegion),
-                            ),
-                        ),
-                ),
-        )
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .class(cosmic::theme::Container::WindowBackground)
-        .into()
     }
-}
 
-fn column<'a>() -> widget::Column<'a, Message, cosmic::Theme, cosmic::Renderer> {
-    widget::Column::new()
-}
-
-fn row<'a>() -> widget::Row<'a, Message, cosmic::Theme, cosmic::Renderer> {
-    widget::Row::new()
+    fn begin_recording(&mut self) -> Task {
+        let request_audio = self
+            .sources
+            .iter()
+            .filter(|source| self.selected_audio.contains(&source.name))
+            .map(|source| source.name.clone())
+            .collect();
+        let source = self.source.as_ref().unwrap().clone();
+        let destination = match &self.destination {
+            Some(path) => path.clone(),
+            None => self.auto_destination(),
+        };
+        // Mix at the rate the selected devices actually run at; the
+        // server default (and a sane fallback) covers the rest.
+        let sample_rate = self
+            .sources
+            .iter()
+            .filter(|source| self.selected_audio.contains(&source.name))
+            .find_map(|source| source.rate)
+            .unwrap_or(48000);
+        let crop = self.crop.unwrap();
+        self.error = None;
+        self.saved = None;
+        // Otherwise the timer shows the previous recording's total
+        // while the encoder chain is being probed.
+        self.elapsed = Duration::ZERO;
+        self.resumed = None;
+        self.send(
+            media::Command::Start {
+                source,
+                destination,
+                audio: request_audio,
+                crop,
+                sample_rate,
+            },
+            Phase::Starting,
+        )
+    }
 }
 
 fn destroy_popup(id: window::Id) -> Task {
     iced::platform_specific::shell::commands::popup::destroy_popup(id)
+}
+
+fn destroy_layer(id: window::Id) -> Task {
+    iced::platform_specific::shell::commands::layer_surface::destroy_layer_surface(id)
+}
+
+fn shortcut_surface_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    id: window::Id,
+) -> Option<Message> {
+    use cosmic::iced::core::event::{PlatformSpecific, wayland};
+
+    match event {
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::ShortcutUnfocused(id)),
+        iced::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Layer(
+            wayland::LayerEvent::Unfocused,
+            _,
+            id,
+        ))) => Some(Message::ShortcutUnfocused(id)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
