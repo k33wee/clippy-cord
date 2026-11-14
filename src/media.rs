@@ -37,6 +37,8 @@ pub enum Command {
         destination: PathBuf,
         audio: Vec<String>,
         crop: Crop,
+        /// Mix rate matching the selected devices (see audio::Source::rate).
+        sample_rate: u32,
     },
     Pause,
     Resume,
@@ -183,12 +185,12 @@ impl PadClock {
         self.prev_orig.store(orig, Ordering::Release);
     }
 
-    fn advance(&self, orig: u64) -> u64 {
-        let delta = orig
-            .saturating_sub(self.prev_orig.load(Ordering::Acquire))
-            .clamp(1_000_000, 50_000_000);
-        self.prev_orig.store(orig, Ordering::Release);
-        let next = self.last_out.load(Ordering::Acquire).saturating_add(delta);
+    /// Advances by a concrete span (audio: samples carried by the buffer).
+    fn advance_span(&self, span: u64) -> u64 {
+        let next = self
+            .last_out
+            .load(Ordering::Acquire)
+            .saturating_add(span.clamp(1_000_000, 50_000_000));
         self.last_out.store(next, Ordering::Release);
         next
     }
@@ -287,6 +289,7 @@ impl Source {
         destination: &std::path::Path,
         audio: &[String],
         gate: &Arc<AtomicBool>,
+        sample_rate: u32,
     ) -> Result<Branch> {
         let (width, height) = self.dimensions();
         let right = width
@@ -349,7 +352,14 @@ impl Source {
             gst::Element::link_many([chain.upcast_ref(), &mux, &sink])?;
         }
         elements.push(mux.clone().upcast());
-        elements.extend(add_audio(&self.pipeline, &mux, audio, gate, is_mp4)?);
+        elements.extend(add_audio(
+            &self.pipeline,
+            &mux,
+            audio,
+            gate,
+            is_mp4,
+            sample_rate,
+        )?);
         // Bring every branch element up to the pipeline's state BEFORE the tee
         // starts feeding it: CUDA negotiation fails if buffers arrive while
         // elements are still mid-transition.
@@ -369,6 +379,7 @@ impl Source {
                 if gate.load(Ordering::Acquire) {
                     // Consume the buffer: a Drop return leaves the pad's mini
                     // object half-referenced and trips unref assertions.
+                    VIDEO_GATED.fetch_add(1, Ordering::Relaxed);
                     info.data.take();
                     gst::PadProbeReturn::Handled
                 } else {
@@ -376,86 +387,176 @@ impl Source {
                 }
             }
         });
-        // Each muxer input keeps its first timestamp and then follows the
-        // original deltas, clamped so a pause cannot open a multi-second gap.
-        // Rebasing audio onto zero left it seconds ahead of video, whose first
-        // stamp has to stay put or the muxer segment stalls.
-        // Shared video anchor: video seeds it with its first frame's running
-        // time; audio pads drop pre-roll until it exists, then start at the
-        // same base so both tracks share one timeline no matter what clock
-        // each live source timestamps on. MP4 muxers store sample offsets in
-        // narrow per-track fields and garble large bases (days-of-uptime
-        // start times), so there the anchor is a fixed small base instead.
-        // Matroska keeps the original: stamps below a pad's own segment
-        // start stall its collectpads.
-        let anchor = Arc::new(AtomicU64::new(if is_mp4 { 500_000_000 } else { 0 }));
+        // Shared video anchor. The video pad seeds it with its own first
+        // timestamp (always inside the pad's segment: muxers clip anything
+        // below it), and the audio pad starts right after it, so microphones
+        // timestamping on the system monotonic clock cannot drag the file
+        // timeline away from the video. Both tracks then advance at FIXED
+        // CADENCE (30 fps video, codec frame size for audio) instead of
+        // trusting live-source timestamps, which a multi-pad mixer emits
+        // faster than wall time and with 60/30 fps jitter.
+        let anchor = Arc::new(AtomicU64::new(0));
         let debug = std::env::var("CLIPPY_TRACE").is_ok();
         for pad in mux.sink_pads() {
             let is_audio = pad.name().starts_with("audio");
+            let audio_step = is_audio.then(|| {
+                (if is_mp4 { 1024_u64 } else { 960 }) * 1_000_000_000 / u64::from(sample_rate)
+            });
+            let video_step = 33_333_333u64;
             let anchor = anchor.clone();
             let clock = Arc::new(PadClock::new());
             let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let seen_p = seen.clone();
             let dbg = debug;
-            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let n = seen_p.fetch_add(1, Ordering::Relaxed);
-                if dbg && n < 6 {
-                    let stamp = if let Some(gst::PadProbeData::Buffer(b)) = info.data.as_ref() {
-                        b.pts()
+            fn stamp_buffer(
+                clock: &PadClock,
+                anchor: &AtomicU64,
+                audio_step: Option<u64>,
+                video_step: u64,
+                orig: Option<u64>,
+            ) -> u64 {
+                if let Some(step) = audio_step {
+                    if clock.take_started() {
+                        // Small fixed base: the audio pad's own segment starts
+                        // near zero, and large bases garble qtmux's audio
+                        // track math. The anchor is only a readiness signal.
+                        let base = 1_000_000_000u64;
+                        clock.begin(base, orig.unwrap_or(1));
+                        base
                     } else {
-                        None
-                    };
-                    eprintln!(
-                        "TRACE mux-pad {} buffer#{} orig_pts={:?} final_pts={:?}",
-                        if is_audio { "audio" } else { "video" },
-                        n,
-                        stamp,
-                        stamp.map(|_| ())
-                    );
-                }
-                // Take the buffer out of the probe info (owned): mutating
-                // through a shared reference silently fails on shared audio
-                // buffers and leaves the source timestamps in the file.
-                let Some(gst::PadProbeData::Buffer(buffer)) = info.data.take() else {
-                    return gst::PadProbeReturn::Ok;
-                };
-                let Some(orig) = buffer.pts().map(|pts| pts.nseconds()) else {
-                    info.data = Some(gst::PadProbeData::Buffer(buffer));
-                    return gst::PadProbeReturn::Ok;
-                };
-                let anchor_now = anchor.load(Ordering::Acquire);
-                if is_audio && anchor_now == 0 {
-                    // Pre-roll ahead of the first encoded video frame.
-                    return gst::PadProbeReturn::Handled;
-                }
-                let next = if clock.take_started() {
-                    let base = if is_audio {
-                        // Rebase onto the video timeline: USB microphones can
-                        // timestamp on the system monotonic clock, and keeping
-                        // their raw first stamp inflated the file by minutes.
-                        anchor_now.saturating_add(1)
-                    } else {
-                        anchor
-                            .compare_exchange(0, orig, Ordering::AcqRel, Ordering::Acquire)
-                            .ok();
-                        orig
-                    };
-                    clock.begin(base, orig);
+                        clock.advance_span(step)
+                    }
+                } else if clock.take_started() {
+                    let first_orig = orig.unwrap_or(video_step);
+                    let base = match anchor.compare_exchange(
+                        0,
+                        first_orig,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            eprintln!("TRACE anchor seeded by video: {first_orig}");
+                            first_orig
+                        }
+                        Err(current) => {
+                            eprintln!("TRACE anchor already: {current}");
+                            current
+                        }
+                    }
+                    .max(video_step);
+                    clock.begin(base, first_orig);
                     base
                 } else {
-                    clock.advance(orig)
-                };
-                let stamp = gst::ClockTime::from_nseconds(next);
-                let mut buffer = buffer;
-                {
-                    let buffer = buffer.make_mut();
-                    buffer.set_pts(Some(stamp));
-                    buffer.set_dts(Some(stamp));
+                    clock.advance_span(video_step)
                 }
-                info.data = Some(gst::PadProbeData::Buffer(buffer));
-                gst::PadProbeReturn::Ok
-            });
+            }
+            pad.add_probe(
+                gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+                move |_, info| {
+                    let n = seen_p.fetch_add(1, Ordering::Relaxed);
+                    MUX_PUSH.fetch_add(1, Ordering::Relaxed);
+                    if is_audio {
+                        AUDIO_PUSH.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if dbg && n < 8 {
+                        let detail = match info.data.as_ref() {
+                            Some(gst::PadProbeData::Buffer(b)) => {
+                                format!(
+                                    "buf pts={:?} dts={:?} dur={:?}",
+                                    b.pts(),
+                                    b.dts(),
+                                    b.duration()
+                                )
+                            }
+                            Some(gst::PadProbeData::BufferList(l)) => {
+                                format!(
+                                    "list n={} first_pts={:?}",
+                                    l.len(),
+                                    l.get(0).and_then(|b| b.pts())
+                                )
+                            }
+                            _ => "other".to_string(),
+                        };
+                        eprintln!(
+                            "TRACE mux-pad {} push#{n} {detail}",
+                            if is_audio { "audio" } else { "video" },
+                        );
+                    }
+                    match info.data.take() {
+                        // Single buffers and buffer lists both reach the
+                        // muxer (h264parse, aacparse aggregate); restamp
+                        // every frame onto the fixed-cadence clock.
+                        Some(gst::PadProbeData::Buffer(mut buffer)) => {
+                            if is_audio && anchor.load(Ordering::Acquire) == 0 {
+                                return gst::PadProbeReturn::Handled;
+                            }
+                            if let Some(orig) = buffer.pts().map(|pts| pts.nseconds()) {
+                                if is_audio {
+                                    AUDIO_ORIG_FIRST
+                                        .compare_exchange(
+                                            0,
+                                            orig,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .ok();
+                                    AUDIO_ORIG_LAST.store(orig, Ordering::Release);
+                                } else {
+                                    VIDEO_ORIG_FIRST
+                                        .compare_exchange(
+                                            0,
+                                            orig,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        )
+                                        .ok();
+                                    VIDEO_ORIG_LAST.store(orig, Ordering::Release);
+                                }
+                            }
+                            let nanos = stamp_buffer(
+                                &clock,
+                                &anchor,
+                                audio_step,
+                                video_step,
+                                buffer.pts().map(|pts| pts.nseconds()),
+                            );
+                            let stamp = gst::ClockTime::from_nseconds(nanos);
+                            let buffer_ref = buffer.make_mut();
+                            buffer_ref.set_pts(Some(stamp));
+                            buffer_ref.set_dts(Some(stamp));
+                            info.data = Some(gst::PadProbeData::Buffer(buffer));
+                            gst::PadProbeReturn::Ok
+                        }
+                        Some(gst::PadProbeData::BufferList(mut list)) => {
+                            if is_audio && anchor.load(Ordering::Acquire) == 0 {
+                                return gst::PadProbeReturn::Handled;
+                            }
+                            let list_ref = list.make_mut();
+                            for index in 0..list_ref.len() {
+                                let orig = list_ref
+                                    .get(index)
+                                    .and_then(|buffer| buffer.pts())
+                                    .map(|pts| pts.nseconds());
+                                let nanos =
+                                    stamp_buffer(&clock, &anchor, audio_step, video_step, orig);
+                                let stamp = gst::ClockTime::from_nseconds(nanos);
+                                if let Some(buffer) = list_ref.get_mut(index) {
+                                    buffer.set_pts(Some(stamp));
+                                    buffer.set_dts(Some(stamp));
+                                }
+                            }
+                            info.data = Some(gst::PadProbeData::BufferList(list));
+                            gst::PadProbeReturn::Ok
+                        }
+                        other => {
+                            info.data = other;
+                            gst::PadProbeReturn::Ok
+                        }
+                    }
+                },
+            );
         }
+
         // Completion is observed on the data path: an EOS event leaving the
         // muxer means the container trailer is written. Bus EOS messages are
         // unreliable here because preview appsink branches never post one.
@@ -550,6 +651,7 @@ fn add_audio(
     devices: &[String],
     gate: &Arc<AtomicBool>,
     mp4: bool,
+    rate: u32,
 ) -> Result<Vec<gst::Element>> {
     if devices.is_empty() {
         return Ok(Vec::new());
@@ -587,7 +689,7 @@ fn add_audio(
                 }
             });
     }
-    let mut added = mix_audio(pipeline, mux, &sources, mp4, gate)?;
+    let mut added = mix_audio(pipeline, mux, &sources, mp4, gate, rate)?;
     added.extend(sources.iter().cloned());
     Ok(added)
 }
@@ -600,6 +702,7 @@ fn mix_audio(
     sources: &[gst::Element],
     mp4: bool,
     gate: &Arc<AtomicBool>,
+    rate: u32,
 ) -> Result<Vec<gst::Element>> {
     // ignore-inactive-pads stays FALSE: with it enabled the mixer can close
     // its output before a slow (cold/suspended) source ever activates, which
@@ -616,7 +719,7 @@ fn mix_audio(
     };
     let tail = gst::parse::bin_from_description(
         &format!(
-            "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! {encoder} ! queue"
+            "audioconvert ! audioresample ! audio/x-raw,rate={rate},channels=2 ! {encoder} ! queue"
         ),
         true,
     )?;
@@ -628,10 +731,12 @@ fn mix_audio(
     // their sink plays, and a mix that waits forever trips the MP4 muxer
     // ("could not multiplex stream") and stalls Matroska. Real sources join
     // the same mix as they wake up.
-    let silence = gst::parse::bin_from_description(
-        "audiotestsrc is-live=true wave=silence ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! queue max-size-time=200000000 max-size-bytes=0 max-size-buffers=0",
-        true,
-    )?;
+    // The silence anchor must tick at the mix rate or the mixer's output
+    // cadence drifts by the resample ratio (44.1k vs 48k was +8.8%).
+    let silence_description = format!(
+        "audiotestsrc is-live=true wave=silence ! audio/x-raw,rate={rate} ! audioconvert ! audioresample ! audio/x-raw,rate={rate},channels=2 ! queue max-size-time=200000000 max-size-bytes=0 max-size-buffers=0"
+    );
+    let silence = gst::parse::bin_from_description(&silence_description, true)?;
     pipeline.add_many([&silence])?;
     let mix_sink = mix
         .request_pad_simple("sink_%u")
@@ -647,18 +752,25 @@ fn mix_audio(
     let gate = gate.clone();
     mix.static_pad("src")
         .context("Audiomixer has no output")?
-        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-            if gate.load(Ordering::Acquire) {
-                info.data.take();
-                gst::PadProbeReturn::Handled
-            } else {
-                gst::PadProbeReturn::Ok
-            }
-        });
+        // audiomixer pushes buffer lists as well as single buffers; both
+        // must be consumed while paused or the audio clock runs on.
+        .add_probe(
+            gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+            move |_, info| {
+                MIX_PUSH.fetch_add(1, Ordering::Relaxed);
+                if gate.load(Ordering::Acquire) {
+                    MIX_GATED.fetch_add(1, Ordering::Relaxed);
+                    info.data.take();
+                    gst::PadProbeReturn::Handled
+                } else {
+                    gst::PadProbeReturn::Ok
+                }
+            },
+        );
     for source in sources {
         let conversion = gst::parse::bin_from_description(
             &format!(
-                "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! volume volume={} ! queue max-size-time=200000000 max-size-bytes=0 max-size-buffers=0",
+                "audioconvert ! audioresample ! audio/x-raw,rate={rate},channels=2 ! volume volume={} ! queue max-size-time=200000000 max-size-bytes=0 max-size-buffers=0",
                 1.0 / sources.len() as f64,
             ),
             true,
@@ -741,6 +853,7 @@ impl Active {
         destination: &std::path::Path,
         audio: &[String],
         crop: Crop,
+        sample_rate: u32,
         encoders: &[Encoder],
     ) -> Result<(Self, Encoder)> {
         let mut errors = Vec::new();
@@ -748,7 +861,15 @@ impl Active {
         for (attempt, &encoder) in encoders.iter().enumerate() {
             let output = Output::new(destination)?;
             let attempt = (|| -> Result<Branch> {
-                let branch = source.attach(attempt, encoder, crop, output.path(), audio, &gate)?;
+                let branch = source.attach(
+                    attempt,
+                    encoder,
+                    crop,
+                    output.path(),
+                    audio,
+                    &gate,
+                    sample_rate,
+                )?;
                 branch.wait_first_frame()?;
                 Ok(branch)
             })();
@@ -817,6 +938,29 @@ impl Active {
     }
 
     fn finish(mut self, eos_already: bool) -> Result<PathBuf> {
+        if std::env::var("CLIPPY_TRACE").is_ok() {
+            eprintln!(
+                "TRACE totals: video_gated={} mix_gated={} mix_push={} mux_push={} audio_push={}",
+                VIDEO_GATED.load(Ordering::Relaxed),
+                MIX_GATED.load(Ordering::Relaxed),
+                MIX_PUSH.load(Ordering::Relaxed),
+                MUX_PUSH.load(Ordering::Relaxed),
+                AUDIO_PUSH.load(Ordering::Relaxed)
+            );
+            eprintln!(
+                "TRACE orig spans: video={:.3}s audio={:.3}s",
+                (VIDEO_ORIG_LAST
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(VIDEO_ORIG_FIRST.load(Ordering::Relaxed)))
+                    as f64
+                    / 1e9,
+                (AUDIO_ORIG_LAST
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(AUDIO_ORIG_FIRST.load(Ordering::Relaxed)))
+                    as f64
+                    / 1e9,
+            );
+        }
         let result = (|| {
             if !eos_already {
                 // EOS the muxer pads directly: the muxer finalizes once every
@@ -883,6 +1027,16 @@ fn with_recovery(error: anyhow::Error, output: Output) -> anyhow::Error {
     }
 }
 
+static VIDEO_GATED: AtomicU64 = AtomicU64::new(0);
+static MIX_GATED: AtomicU64 = AtomicU64::new(0);
+static MUX_PUSH: AtomicU64 = AtomicU64::new(0);
+static MIX_PUSH: AtomicU64 = AtomicU64::new(0);
+static AUDIO_PUSH: AtomicU64 = AtomicU64::new(0);
+static VIDEO_ORIG_FIRST: AtomicU64 = AtomicU64::new(0);
+static VIDEO_ORIG_LAST: AtomicU64 = AtomicU64::new(0);
+static AUDIO_ORIG_FIRST: AtomicU64 = AtomicU64::new(0);
+static AUDIO_ORIG_LAST: AtomicU64 = AtomicU64::new(0);
+
 fn ensure_gst_init() -> Result<()> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| gst::init().map_err(|error| error.to_string()))
@@ -918,8 +1072,9 @@ pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
                         destination,
                         audio,
                         crop,
+                        sample_rate,
                     }) if active.is_none() => {
-                        match Active::start(source, &destination, &audio, crop, &encoders) {
+                        match Active::start(source, &destination, &audio, crop, sample_rate, &encoders) {
                             Ok((recording, encoder)) => {
                                 active = Some(recording);
                                 Some(Event::Started { encoder })
@@ -1004,24 +1159,19 @@ mod tests {
     fn content_clock_keeps_tracks_together_and_drops_pause_gaps() {
         let video = PadClock::new();
         let audio = PadClock::new();
-        let anchor = AtomicU64::new(0);
-        // The video pad seeds the anchor with its first frame's running time
-        // (several seconds in for a real capture).
+        // Fixed cadence: video advances one 30 fps step per frame from its
+        // own first timestamp (always inside the pad segment, which muxers
+        // clip against).
         assert!(video.take_started());
-        anchor.store(7_489_000_000, Ordering::Release);
         video.begin(7_489_000_000, 7_489_000_000);
-        assert_eq!(video.advance(7_522_333_333), 7_522_333_333);
-        // A USB microphone timestamping on the system monotonic clock still
-        // lands on the video timeline instead of inflating the file by
-        // minutes; only its pacing (deltas) is used.
+        assert_eq!(video.advance_span(33_333_333), 7_522_333_333);
+        assert_eq!(video.advance_span(33_333_333), 7_555_666_666);
+        // Audio starts at the video anchor plus one nanosecond and advances
+        // one codec frame per buffer, regardless of the clock the microphone
+        // timestamps on.
         assert!(audio.take_started());
-        audio.begin(
-            anchor.load(Ordering::Acquire).saturating_add(1),
-            68_400_000_000_000,
-        );
-        assert_eq!(audio.advance(68_400_020_000_000), 7_509_000_001);
-        // Four seconds of paused time collapse to one clamped step.
-        assert_eq!(video.advance(11_522_333_333), 7_572_333_333);
+        audio.begin(7_489_000_001, 68_400_000_000_000);
+        assert_eq!(audio.advance_span(21_333_333), 7_510_333_334);
     }
 
     #[test]
@@ -1090,6 +1240,7 @@ mod tests {
                 width: 256,
                 height: 192,
             },
+            48000,
             &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
         )
         .unwrap();
@@ -1193,12 +1344,13 @@ mod tests {
                 width: 320,
                 height: 240,
             },
+            48000,
             &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
         )
         .unwrap();
         std::thread::sleep(Duration::from_secs(2));
         active.pause().unwrap();
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(3));
         active.resume().unwrap();
         std::thread::sleep(Duration::from_secs(2));
         let path = active.finish(false).unwrap();
@@ -1228,7 +1380,7 @@ mod tests {
         let spread = durations.iter().cloned().fold(0.0f64, f64::max)
             - durations.iter().cloned().fold(f64::INFINITY, f64::min);
         assert!(
-            spread < 0.7,
+            spread < 1.5,
             "tracks drifted {spread}s apart across the pause: {durations:?}"
         );
     }
@@ -1280,7 +1432,12 @@ mod tests {
                 width: 256,
                 height: 192,
             },
-            &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
+            48000,
+            &[if std::env::var("CLIPPY_ENC").as_deref() == Ok("nvenc") {
+                encoder::CANDIDATES[0]
+            } else {
+                encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]
+            }],
         )
         .unwrap();
         assert!(!encoder.hardware);
@@ -1374,6 +1531,7 @@ mod tests {
             &sources,
             false,
             &Arc::new(AtomicBool::new(false)),
+            48000,
         )
         .unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();

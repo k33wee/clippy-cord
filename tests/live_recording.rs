@@ -54,6 +54,108 @@ fn partial_recordings(dir: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Scripted reproduction for frozen-frame reports: real portal video, real
+/// NVENC path, USB PnP microphone plus the Scarlett monitor, one pause.
+/// Run: cargo test --test live_recording live_direct -- --ignored --nocapture
+/// Approve the portal once; leave background audio playing.
+#[tokio::test]
+#[ignore = "opens the desktop portal and records with a pause"]
+async fn live_direct_pause_script() {
+    let capture = portal::select(portal::Mode::Screen)
+        .await
+        .unwrap()
+        .expect("portal approved");
+    let (source, snapshot) = tokio::task::spawn_blocking(move || media::open(capture))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sources = audio::discover().await.unwrap();
+    let mic = sources
+        .iter()
+        .find(|s| !s.output && s.label.to_lowercase().contains("usb pnp"))
+        .map(|s| s.name.clone())
+        .expect("USB PnP microphone not found");
+    let monitor = sources
+        .iter()
+        .find(|s| s.output && s.label.to_lowercase().contains("scarlett"))
+        .map(|s| s.name.clone())
+        .expect("Scarlett monitor not found");
+    let selected = vec![mic, monitor];
+    eprintln!("audio sources selected: {selected:?}");
+
+    let destination: PathBuf = PathBuf::from("/tmp/clippy-direct.mp4");
+    let _ = std::fs::remove_file(&destination);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (names_tx, names_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            while let Some(event) = rx.recv().await {
+                let name = match event {
+                    media::Event::Ready(_) => "ready",
+                    media::Event::Started { .. } => "started",
+                    media::Event::Paused(_) => "paused",
+                    media::Event::Resumed(_) => "resumed",
+                    media::Event::Finished(_) => "finished",
+                    media::Event::Failed(error) => panic!("backend failed: {error}"),
+                };
+                eprintln!("EVENT {name} at {:?}", std::time::Instant::now());
+                if names_tx.send(name).is_err() {
+                    return;
+                }
+            }
+        });
+    });
+    let controller = media::spawn(tx);
+    expect_event(&names_rx, Duration::from_secs(120), "ready");
+    controller
+        .send(media::Command::Start {
+            source: std::sync::Arc::new(source),
+            destination: destination.clone(),
+            audio: selected,
+            crop: Selection::between((0.0, 0.0), (1.0, 1.0))
+                .pixels(snapshot.width, snapshot.height)
+                .unwrap(),
+            sample_rate: 48000,
+        })
+        .unwrap();
+    expect_event(&names_rx, Duration::from_secs(30), "started");
+    std::thread::sleep(Duration::from_secs(6));
+    controller.send(media::Command::Pause).unwrap();
+    expect_event(&names_rx, Duration::from_secs(15), "paused");
+    std::thread::sleep(Duration::from_secs(3));
+    controller.send(media::Command::Resume).unwrap();
+    expect_event(&names_rx, Duration::from_secs(15), "resumed");
+    std::thread::sleep(Duration::from_secs(6));
+    controller.send(media::Command::Stop).unwrap();
+    expect_event(&names_rx, Duration::from_secs(30), "finished");
+
+    assert!(destination.exists(), "final recording missing");
+    let metadata = ffprobe(&destination);
+    for stream in metadata["streams"].as_array().unwrap() {
+        eprintln!(
+            "stream {} {} start {} dur {}",
+            stream["codec_name"].as_str().unwrap_or("?"),
+            stream["codec_type"].as_str().unwrap_or("?"),
+            stream["start_time"].as_str().unwrap_or("?"),
+            stream["duration"].as_str().unwrap_or("?")
+        );
+    }
+    let freezedetect = std::process::Command::new("ffmpeg")
+        .args(["-v", "info", "-i"])
+        .arg(&destination)
+        .args(["-vf", "freezedetect=n=0.001:d=1", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    eprintln!("--- freezedetect ---");
+    eprintln!("{}", String::from_utf8_lossy(&freezedetect.stderr));
+}
+
 #[tokio::test]
 #[ignore = "opens the desktop portal and records a short clip with a microphone"]
 async fn live_mic_recording_lands_on_the_video_timeline() {
@@ -119,6 +221,7 @@ async fn live_mic_recording_lands_on_the_video_timeline() {
             crop: Selection::between((0.0, 0.0), (1.0, 1.0))
                 .pixels(snapshot.width, snapshot.height)
                 .unwrap(),
+            sample_rate: 48000,
         })
         .unwrap();
     expect_event(&names_rx, Duration::from_secs(30), "started");
@@ -217,6 +320,7 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
         crop: Selection::between((0.0, 0.0), (1.0, 1.0))
             .pixels(snapshot.width, snapshot.height)
             .unwrap(),
+        sample_rate: 48000,
     };
     controller.send(request).unwrap();
     expect_event(&names_rx, Duration::from_secs(30), "started");

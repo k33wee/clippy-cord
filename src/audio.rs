@@ -8,6 +8,8 @@ pub struct Source {
     pub name: String,
     pub label: String,
     pub output: bool,
+    /// Sample rate from the device's current specification, if reported.
+    pub rate: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -15,6 +17,14 @@ struct PulseSource {
     name: String,
     description: Option<String>,
     monitor_of_sink: Option<serde_json::Value>,
+    sample_specification: Option<String>,
+}
+
+/// "s16le 2ch 48000Hz" -> 48000
+fn parse_rate(spec: &str) -> Option<u32> {
+    spec.split_whitespace()
+        .find_map(|token| token.strip_suffix("Hz"))
+        .and_then(|rate| rate.parse().ok())
 }
 
 fn shorten(text: &str) -> String {
@@ -61,6 +71,7 @@ fn parse_sources(json: &str) -> Result<Vec<Source>> {
                     if output { "Speakers" } else { "Microphone" }
                 ),
                 output,
+                rate: source.sample_specification.as_deref().and_then(parse_rate),
             }
         })
         .collect();

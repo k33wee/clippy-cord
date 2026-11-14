@@ -451,6 +451,14 @@ impl Application for Applet {
                     Some(path) => path.clone(),
                     None => self.auto_destination(),
                 };
+                // Mix at the rate the selected devices actually run at; the
+                // server default (and a sane fallback) covers the rest.
+                let sample_rate = self
+                    .sources
+                    .iter()
+                    .filter(|source| self.selected_audio.contains(&source.name))
+                    .find_map(|source| source.rate)
+                    .unwrap_or(48000);
                 let crop = self.crop.unwrap();
                 self.error = None;
                 self.saved = None;
@@ -464,6 +472,7 @@ impl Application for Applet {
                         destination,
                         audio: request_audio,
                         crop,
+                        sample_rate,
                     },
                     Phase::Starting,
                 );
