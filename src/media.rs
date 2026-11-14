@@ -587,7 +587,7 @@ fn add_audio(
                 }
             });
     }
-    let mut added = mix_audio(pipeline, mux, &sources, mp4)?;
+    let mut added = mix_audio(pipeline, mux, &sources, mp4, gate)?;
     added.extend(sources.iter().cloned());
     Ok(added)
 }
@@ -599,6 +599,7 @@ fn mix_audio(
     mux: &gst::Element,
     sources: &[gst::Element],
     mp4: bool,
+    gate: &Arc<AtomicBool>,
 ) -> Result<Vec<gst::Element>> {
     // ignore-inactive-pads stays FALSE: with it enabled the mixer can close
     // its output before a slow (cold/suspended) source ever activates, which
@@ -640,6 +641,20 @@ fn mix_audio(
         .context("Silence branch has no output")?
         .link(&mix_sink)?;
     added.push(silence.upcast());
+    // The silence anchor keeps the mix producing during a pause, which would
+    // otherwise let the audio track run on while video freezes: gate the
+    // mixer output too, so both clocks stop together.
+    let gate = gate.clone();
+    mix.static_pad("src")
+        .context("Audiomixer has no output")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if gate.load(Ordering::Acquire) {
+                info.data.take();
+                gst::PadProbeReturn::Handled
+            } else {
+                gst::PadProbeReturn::Ok
+            }
+        });
     for source in sources {
         let conversion = gst::parse::bin_from_description(
             &format!(
@@ -1168,7 +1183,7 @@ mod tests {
         };
         record_source.set_state(gst::State::Playing).unwrap();
         let audio = vec!["alsa_input.usb-0c76_USB_PnP_Audio_Device-00.mono-fallback".to_string()];
-        let (active, _) = Active::start(
+        let (mut active, _) = Active::start(
             Arc::new(record_source),
             &destination,
             &audio,
@@ -1181,7 +1196,11 @@ mod tests {
             &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
         )
         .unwrap();
-        std::thread::sleep(Duration::from_secs(4));
+        std::thread::sleep(Duration::from_secs(2));
+        active.pause().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        active.resume().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
         let path = active.finish(false).unwrap();
         let probe = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-show_streams", "-of", "json"])
@@ -1190,6 +1209,7 @@ mod tests {
             .unwrap();
         eprintln!("{}", String::from_utf8_lossy(&probe.stdout));
         let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let mut durations: Vec<f64> = Vec::new();
         for stream in metadata["streams"].as_array().unwrap() {
             eprintln!(
                 "stream {} {} start {} dur {}",
@@ -1198,7 +1218,19 @@ mod tests {
                 stream["start_time"].as_str().unwrap_or("?"),
                 stream["duration"].as_str().unwrap_or("?")
             );
+            durations.push(
+                stream["duration"]
+                    .as_str()
+                    .and_then(|d| d.parse().ok())
+                    .unwrap_or_default(),
+            );
         }
+        let spread = durations.iter().cloned().fold(0.0f64, f64::max)
+            - durations.iter().cloned().fold(f64::INFINITY, f64::min);
+        assert!(
+            spread < 0.7,
+            "tracks drifted {spread}s apart across the pause: {durations:?}"
+        );
     }
 
     /// MP4 container: h264parse in front of the muxer, MP4-shaped output.
@@ -1336,7 +1368,14 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let _ = mix_audio(&pipeline, &mux, &sources, false).unwrap();
+        let _ = mix_audio(
+            &pipeline,
+            &mux,
+            &sources,
+            false,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         pipeline.set_state(gst::State::Paused).unwrap();
