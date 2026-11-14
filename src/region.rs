@@ -97,7 +97,7 @@ impl canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Picker {
                 width: selection.width * image.width,
                 height: selection.height * image.height,
             };
-            let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
+            let shade = Color::from_rgba(0.0, 0.0, 0.0, 0.72);
             for rect in [
                 Rectangle {
                     height: selected.y - image.y,

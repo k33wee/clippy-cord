@@ -60,6 +60,12 @@ pub(super) fn view(app: &Applet) -> Element<'_, Message> {
     .padding(16)
     .width(Length::Fill)
     .height(Length::Fill)
-    .class(cosmic::theme::Container::WindowBackground)
+    // The applet theme is translucent and WindowBackground rounds the bottom
+    // corners, so those wedges showed the desktop. Fill them solid.
+    .class(cosmic::theme::Container::custom(|theme| {
+        let mut style = cosmic::theme::Container::background(theme.cosmic(), false);
+        style.border.radius = 0.0.into();
+        style
+    }))
     .into()
 }

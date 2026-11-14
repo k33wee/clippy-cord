@@ -86,7 +86,9 @@ pub enum Message {
     Tick,
     DismissError,
     ToggleViaIpc,
+    ShortcutFocused(window::Id),
     ShortcutUnfocused(window::Id),
+    ShortcutSized(window::Id, iced::Size),
     ShortcutUnfocusSettled(u64),
     DismissShortcut,
     ShowCapture,
@@ -106,6 +108,9 @@ pub struct Applet {
     shortcut: Option<window::Id>,
     /// Portal dialogs cannot sit under that layer, so it is closed and restored.
     restore_shortcut: bool,
+    /// Set once the centered card has keyboard focus. Earlier unfocus events
+    /// are the shortcut key itself and must not dismiss the card.
+    shortcut_focused_at: Option<Instant>,
     /// Bumped when the shortcut is toggled or closed, so a late unfocus
     /// cannot reopen the race against `--toggle`.
     shortcut_epoch: u64,
@@ -154,12 +159,16 @@ impl Application for Applet {
         core.window.show_headerbar = standalone;
         core.window.sharp_corners = true;
         core.window.show_close = standalone;
+        // COSMIC Panel drops a new layer surface when the applet pushes a
+        // corner radius before the first configure.
+        core.set_auto_corner_radius(cosmic::core::Auto::Window | cosmic::core::Auto::Popup);
         let mut app = Self {
             core,
             standalone,
             popup: None,
             shortcut: None,
             restore_shortcut: false,
+            shortcut_focused_at: None,
             shortcut_epoch: 0,
             picker: None,
             mode: Mode::Screen,
@@ -250,7 +259,9 @@ impl Application for Applet {
                 _ => None,
             }));
         }
-        if self.shortcut.is_some() {
+        // Always listen. The first configure can arrive before a subscription
+        // that is created only after `shortcut` is set.
+        if !self.standalone {
             subscriptions.push(iced::event::listen_with(shortcut_surface_event));
         }
         Subscription::batch(subscriptions)
@@ -278,15 +289,32 @@ impl Application for Applet {
                 return self.open_shortcut();
             }
             Message::DismissShortcut => return self.close_shortcut(),
+            Message::ShortcutFocused(id) if self.shortcut == Some(id) => {
+                self.shortcut_focused_at.get_or_insert_with(Instant::now);
+                // A focus bounce from the keybinding cancels a pending close.
+                self.shortcut_epoch = self.shortcut_epoch.wrapping_add(1);
+            }
             Message::ShortcutUnfocused(id)
                 if self.shortcut == Some(id) && !self.choosing && self.picker.is_none() =>
             {
+                let Some(focused_at) = self.shortcut_focused_at else {
+                    return Task::none();
+                };
+                if focused_at.elapsed() < Duration::from_millis(600) {
+                    return Task::none();
+                }
                 self.shortcut_epoch = self.shortcut_epoch.wrapping_add(1);
                 let epoch = self.shortcut_epoch;
                 return cosmic::task::future(async move {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                     Message::ShortcutUnfocusSettled(epoch)
                 });
+            }
+            Message::ShortcutSized(id, size) if self.shortcut == Some(id) => {
+                return iced::platform_specific::shell::commands::layer_surface::set_input_zone(
+                    id,
+                    Some(vec![view::shortcut_input_zone(size)]),
+                );
             }
             Message::ShortcutUnfocusSettled(epoch)
                 if epoch == self.shortcut_epoch
@@ -707,6 +735,7 @@ impl Applet {
         }
         let id = window::Id::unique();
         self.shortcut = Some(id);
+        self.shortcut_focused_at = None;
         cosmic::task::message(cosmic::Action::Surface(
             cosmic::surface::action::app_layer_shell::<Self>(
                 |_app: &Self| cosmic::surface::action::LiveSettings {
@@ -719,14 +748,15 @@ impl Applet {
                         layer: cosmic::cctk::sctk::shell::wlr_layer::Layer::Top,
                         keyboard_interactivity:
                             cosmic::cctk::sctk::shell::wlr_layer::KeyboardInteractivity::OnDemand,
-                        // An empty anchor centers the surface on the active screen.
-                        anchor: cosmic::cctk::sctk::shell::wlr_layer::Anchor::empty(),
+                        // The panel's layer proxy never configures a surface
+                        // that asks for both a fixed width and a fixed height.
+                        // Anchor every edge, leave the size unset, and center
+                        // the card in the view.
+                        anchor: cosmic::cctk::sctk::shell::wlr_layer::Anchor::all(),
                         namespace: "clippy-cord".to_string(),
-                        exclusive_zone: 0,
-                        size: Some((
-                            Some(view::SHORTCUT_WIDTH),
-                            Some(view::SHORTCUT_HEIGHT),
-                        )),
+                        exclusive_zone: -1,
+                        size: Some((None, None)),
+                        size_limits: iced::Limits::NONE.min_width(1.0).min_height(1.0),
                         ..Default::default()
                     }
                 },
@@ -739,6 +769,7 @@ impl Applet {
 
     fn close_shortcut(&mut self) -> Task {
         self.restore_shortcut = false;
+        self.shortcut_focused_at = None;
         self.shortcut
             .take()
             .map(destroy_layer)
@@ -761,6 +792,7 @@ impl Applet {
         let popup = self.popup.take().map(destroy_popup);
         let shortcut = self.shortcut.take().map(destroy_layer);
         self.restore_shortcut = false;
+        self.shortcut_focused_at = None;
         match (popup, shortcut) {
             (Some(popup), Some(shortcut)) => popup.chain(shortcut),
             (Some(task), None) | (None, Some(task)) => task,
@@ -862,7 +894,14 @@ fn shortcut_surface_event(
     use cosmic::iced::core::event::{PlatformSpecific, wayland};
 
     match event {
+        iced::Event::Window(window::Event::Focused) => Some(Message::ShortcutFocused(id)),
         iced::Event::Window(window::Event::Unfocused) => Some(Message::ShortcutUnfocused(id)),
+        iced::Event::Window(window::Event::Resized(size)) => Some(Message::ShortcutSized(id, size)),
+        iced::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Layer(
+            wayland::LayerEvent::Focused,
+            _,
+            id,
+        ))) => Some(Message::ShortcutFocused(id)),
         iced::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Layer(
             wayland::LayerEvent::Unfocused,
             _,

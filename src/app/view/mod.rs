@@ -12,19 +12,38 @@ use cosmic::{Element, theme};
 use super::{Applet, Message, Page};
 use crate::app::style as controls;
 
-pub(super) const SHORTCUT_WIDTH: u32 = 440;
-pub(super) const SHORTCUT_HEIGHT: u32 = 620;
+pub(super) const SHORTCUT_WIDTH: f32 = 440.0;
+pub(super) const SHORTCUT_HEIGHT: f32 = 620.0;
 
 pub(super) fn shortcut(app: &Applet) -> Element<'_, Message> {
-    container(popup(app))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        // The applet theme is transparent. Paint the real window color so
-        // the card stays readable without blurring the desktop.
-        .class(theme::Container::custom(|theme| {
-            theme::Container::background(theme.cosmic(), false)
-        }))
-        .into()
+    container(
+        container(popup(app))
+            .width(SHORTCUT_WIDTH)
+            .height(SHORTCUT_HEIGHT)
+            // The applet theme is transparent. Paint the real window color so
+            // the card stays readable without blurring the desktop.
+            .class(theme::Container::custom(|theme| {
+                theme::Container::background(theme.cosmic(), false)
+            })),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .class(theme::Container::Transparent)
+    .into()
+}
+
+pub(super) fn shortcut_input_zone(surface: cosmic::iced::Size) -> cosmic::iced::Rectangle {
+    let width = SHORTCUT_WIDTH.min(surface.width);
+    let height = SHORTCUT_HEIGHT.min(surface.height);
+    cosmic::iced::Rectangle::new(
+        cosmic::iced::Point::new(
+            ((surface.width - width) * 0.5).max(0.0),
+            ((surface.height - height) * 0.5).max(0.0),
+        ),
+        cosmic::iced::Size::new(width, height),
+    )
 }
 
 pub(super) fn popup(app: &Applet) -> Element<'_, Message> {
@@ -119,4 +138,25 @@ pub(super) fn error_notice(error: &str) -> Element<'_, Message> {
     .width(Length::Fill)
     .class(theme::Container::Card)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SHORTCUT_HEIGHT, SHORTCUT_WIDTH, shortcut_input_zone};
+    use cosmic::iced::Size;
+
+    #[test]
+    fn shortcut_card_is_centered_and_clamped_to_a_small_output() {
+        let zone = shortcut_input_zone(Size::new(1920.0, 1080.0));
+        assert_eq!(zone.width, SHORTCUT_WIDTH);
+        assert_eq!(zone.height, SHORTCUT_HEIGHT);
+        assert_eq!(zone.x, (1920.0 - SHORTCUT_WIDTH) / 2.0);
+        assert_eq!(zone.y, (1080.0 - SHORTCUT_HEIGHT) / 2.0);
+
+        let small = shortcut_input_zone(Size::new(320.0, 400.0));
+        assert_eq!(small.x, 0.0);
+        assert_eq!(small.y, 0.0);
+        assert_eq!(small.width, 320.0);
+        assert_eq!(small.height, 400.0);
+    }
 }
