@@ -1,7 +1,8 @@
 use std::{
     fmt,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     path::PathBuf,
+    str::FromStr,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -76,6 +77,9 @@ pub struct Source {
     record_pad: OnceLock<gst::Pad>,
     width: u32,
     height: u32,
+    /// Frames are DMA-BUF or GL memory. The encoder must not pull them
+    /// through a CPU colorspace conversion.
+    gpu_frames: bool,
     /// Keeps the single portal remote open for the capture's lifetime; the
     /// pipeline must reach NULL before this closes. Taken in Drop and closed
     /// on the teardown thread, after NULL, so a wedged encoder cannot block
@@ -217,56 +221,222 @@ impl PadClock {
     }
 }
 
-/// Builds pipewiresrc ! videoconvert ! tee with a preview appsink, plays until
-/// the first frame arrives, then parks the pipeline in PAUSED so the stream
-/// stays connected without spending CPU until recording begins.
+/// Opens the portal stream and grabs one still for the region picker.
+///
+/// The pipeline stays PLAYING for the whole session: pipewiresrc can deadlock
+/// on PAUSED to PLAYING resumes, so pause is implemented on the data path.
+/// The still branch is removed immediately. Leaving it linked converted every
+/// display frame for a picture that is never shown again.
 pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
     ensure_gst_init()?;
     let fd = capture.open_remote()?;
-    let pipeline = gst::Pipeline::default();
-    let source = gst::ElementFactory::make("pipewiresrc")
-        .property("fd", fd.as_raw_fd())
-        .property("path", capture.node.to_string())
-        .property("do-timestamp", true)
-        .property("keepalive-time", 1000i32)
-        // Window streams are often DMA-BUFs. Without a copy, videoconvert
-        // accepts the caps and then never pushes a frame, so only monitor
-        // capture (usually already in system memory) appears to work.
-        .property("always-copy", true)
-        .build()
-        .context("PipeWire capture is unavailable. Install gstreamer1.0-pipewire.")?;
-    let convert = gst::ElementFactory::make("videoconvert")
-        .property("n-threads", 2u32)
-        .build()?;
-    let tee = gst::ElementFactory::make("tee").build()?;
-    let preview = gst::parse::bin_from_description(
-        "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! videoconvert ! video/x-raw,format=RGBA ! appsink name=preview max-buffers=2 drop=true sync=false",
-        true,
-    )?;
-    pipeline.add_many([&source, &convert, &tee, preview.upcast_ref()])?;
-    gst::Element::link_many([&source, &convert, &tee, preview.upcast_ref()])?;
-    pipeline.set_state(gst::State::Playing)?;
-    let appsink = pipeline
-        .by_name("preview")
-        .and_then(|element| element.downcast::<gst_app::AppSink>().ok())
-        .context("Preview sink missing")?;
-    let sample = appsink
-        .try_pull_sample(gst::ClockTime::from_seconds(10))
-        .context("No frames arrived. If this is a window, leave it visible and choose it again. Minimized windows produce nothing.")?;
-    let snapshot = rgba_frame(&sample)?;
+    let raw = fd.as_raw_fd();
+    let node = capture.node.to_string();
+    // Prefer the compositor's DMA-BUF. Copying 3440x1440 at the display rate
+    // into system memory, then converting it, was the recording's CPU cost.
+    let built = match build_capture(raw, &node, true) {
+        Ok(built) => built,
+        Err(error) => {
+            eprintln!(
+                "Direct capture import failed ({error:#}). Copying frames on the CPU instead."
+            );
+            build_capture(raw, &node, false)?
+        }
+    };
     let source = Source {
-        pipeline,
-        tee,
+        pipeline: built.pipeline,
+        tee: built.tee,
         record_pad: OnceLock::new(),
-        width: snapshot.width,
-        height: snapshot.height,
+        width: built.snapshot.width,
+        height: built.snapshot.height,
+        gpu_frames: built.gpu_frames,
         fd: Some(fd),
         capture: Some(capture),
     };
-    // The pipeline stays PLAYING for the whole session: pipewiresrc can
-    // deadlock on PAUSED->PLAYING resumes, so pause is implemented purely on
-    // the data path instead of via pipeline state.
-    Ok((source, snapshot))
+    source.drop_preview(None);
+    Ok((source, built.snapshot))
+}
+
+struct Opened {
+    pipeline: gst::Pipeline,
+    tee: gst::Element,
+    snapshot: Snapshot,
+    gpu_frames: bool,
+}
+
+fn build_capture(fd: RawFd, node: &str, import: bool) -> Result<Opened> {
+    let pipeline = gst::Pipeline::default();
+    let source = gst::ElementFactory::make("pipewiresrc")
+        .property("fd", fd)
+        .property("path", node)
+        .property("do-timestamp", true)
+        .property("keepalive-time", 1000i32)
+        .property("always-copy", !import)
+        .property("max-buffers", 6i32)
+        .build()
+        .context("PipeWire capture is unavailable. Install gstreamer1.0-pipewire.")?;
+    let tee = gst::ElementFactory::make("tee").build()?;
+    let queue = gst::parse::bin_from_description(
+        "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
+        true,
+    )?;
+    let preview = gst::parse::bin_from_description(
+        if import {
+            "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! glupload ! gldownload ! videoconvert n-threads=1 ! video/x-raw,format=RGBA ! appsink name=preview max-buffers=1 drop=true sync=false"
+        } else {
+            "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! videoconvert n-threads=1 ! video/x-raw,format=RGBA ! appsink name=preview max-buffers=1 drop=true sync=false"
+        },
+        true,
+    )?;
+    // Keeps the tee linked after the still is discarded. An unlinked tee
+    // errors the capture thread, and this sink only drops the buffer.
+    let keepalive = gst::parse::bin_from_description(
+        "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! fakesink sync=false async=false",
+        true,
+    )?;
+    let failed = |pipeline: gst::Pipeline, error: anyhow::Error| -> anyhow::Error {
+        retire(pipeline);
+        error
+    };
+    let link = (|| -> Result<()> {
+        pipeline.add_many([
+            &source,
+            queue.upcast_ref(),
+            &tee,
+            preview.upcast_ref(),
+            keepalive.upcast_ref(),
+        ])?;
+        if import {
+            let filter = gst::ElementFactory::make("capsfilter")
+                .property(
+                    "caps",
+                    gst::Caps::from_str("video/x-raw(memory:DMABuf); video/x-raw")
+                        .context("Invalid capture caps")?,
+                )
+                .build()?;
+            pipeline.add(&filter)?;
+            gst::Element::link_many([&source, queue.upcast_ref(), &filter, &tee])?;
+        } else {
+            let rate = gst::parse::bin_from_description(
+                "videorate drop-only=true ! video/x-raw,framerate=30/1 ! videoconvert n-threads=1",
+                true,
+            )?;
+            pipeline.add(rate.upcast_ref::<gst::Element>())?;
+            gst::Element::link_many([
+                &source,
+                queue.upcast_ref::<gst::Element>(),
+                rate.upcast_ref::<gst::Element>(),
+                &tee,
+            ])?;
+        }
+        tee.link(preview.upcast_ref::<gst::Element>())?;
+        tee.link(keepalive.upcast_ref::<gst::Element>())?;
+        pipeline.set_state(gst::State::Playing)?;
+        Ok(())
+    })();
+    if let Err(error) = link {
+        return Err(failed(pipeline, error));
+    }
+    let appsink = pipeline
+        .by_name("preview")
+        .and_then(|element| element.downcast::<gst_app::AppSink>().ok())
+        .context("Preview sink missing");
+    let appsink = match appsink {
+        Ok(appsink) => appsink,
+        Err(error) => return Err(failed(pipeline, error)),
+    };
+    let sample = match first_frame(
+        &pipeline,
+        &appsink,
+        Duration::from_secs(if import { 4 } else { 8 }),
+    ) {
+        Ok(sample) => sample,
+        Err(error) => return Err(failed(pipeline, error)),
+    };
+    let snapshot = match rgba_frame(&sample) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Err(failed(pipeline, error)),
+    };
+    let caps = tee.static_pad("sink").and_then(|pad| pad.current_caps());
+    if let Some(caps) = caps.as_ref() {
+        eprintln!("Capture format: {caps}");
+    }
+    let gpu_frames = caps.as_ref().is_some_and(gpu_memory);
+    Ok(Opened {
+        pipeline,
+        tee,
+        snapshot,
+        gpu_frames,
+    })
+}
+
+fn first_frame(
+    pipeline: &gst::Pipeline,
+    sink: &gst_app::AppSink,
+    timeout: Duration,
+) -> Result<gst::Sample> {
+    let deadline = Instant::now() + timeout;
+    let bus = pipeline.bus().context("Capture has no bus")?;
+    while Instant::now() < deadline {
+        if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
+            return Ok(sample);
+        }
+        while let Some(message) = bus.pop() {
+            if let gst::MessageView::Error(error) = message.view() {
+                bail!("{} ({})", error.error(), error.debug().unwrap_or_default());
+            }
+        }
+    }
+    bail!(
+        "No frames arrived. If this is a window, leave it visible and choose it again. Minimized windows produce nothing."
+    )
+}
+
+fn gpu_memory(caps: &gst::Caps) -> bool {
+    (0..caps.size()).any(|index| {
+        caps.features(index).is_some_and(|features| {
+            features.contains("memory:DMABuf") || features.contains("memory:GLMemory")
+        })
+    })
+}
+
+/// `set_state(NULL)` on a half-started PipeWire pipeline can block. The
+/// pipeline is moved onto a short-lived thread so a failed import cannot
+/// stick the capture that is about to try the copy path.
+fn retire(pipeline: gst::Pipeline) {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("clippy-cord-teardown".into())
+        .spawn(move || {
+            let _ = pipeline.set_state(gst::State::Null);
+            let _ = tx.send(());
+        });
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+}
+
+fn encoder_head(
+    gpu_frames: bool,
+    encoder: Encoder,
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+) -> String {
+    let full = left == 0 && top == 0 && right == 0 && bottom == 0;
+    let crop = format!("videocrop left={left} top={top} right={right} bottom={bottom} ! ");
+    if !gpu_frames {
+        return if full { String::new() } else { crop };
+    }
+    // NVIDIA can encode a GL texture. Other encoders, and any crop, need
+    // system memory; that download happens after the rate limit, at 30 fps.
+    if full && encoder.conversion.starts_with("cudaupload") {
+        return "glupload ! ".to_string();
+    }
+    let mut head = "gldownload ! videoconvert n-threads=1 ! ".to_string();
+    if !full {
+        head.push_str(&crop);
+    }
+    head
 }
 
 impl Source {
@@ -324,17 +494,22 @@ impl Source {
         let bottom = height
             .checked_sub(crop.top + crop.height)
             .context("Selection exceeds the captured height")?;
-        // The tee hands out system-memory BGRA; every encoder chain either
-        // uploads it (CUDA/VA) or converts it (CPU).
-        let chain = gst::parse::bin_from_description(
-            &format!(
-                "queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! videocrop left={} top={} right={right} bottom={bottom} ! {}",
-                crop.left,
-                crop.top,
+        // System-memory frames are rate-limited by videorate. GPU buffers are
+        // not: videorate makes them writable, and that downloads every kept
+        // DMA-BUF. Those are dropped by a probe instead, which only unrefs.
+        let head = encoder_head(self.gpu_frames, encoder, crop.left, crop.top, right, bottom);
+        let description = if self.gpu_frames {
+            format!(
+                "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! {head}{}",
                 encoder::chain(encoder),
-            ),
-            true,
-        )?;
+            )
+        } else {
+            format!(
+                "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! {head}{}",
+                encoder::chain(encoder),
+            )
+        };
+        let chain = gst::parse::bin_from_description(&description, true)?;
         // MP4 is the default container (broadest player support); Matroska
         // stays available from the file picker. MP4 stores H.264 in avc
         // format and AAC audio, so an h264parse sits in front of the muxer.
@@ -411,6 +586,26 @@ impl Source {
                 }
             }
         });
+        if self.gpu_frames {
+            // Keep one frame each 33ms. The capture stream is the display
+            // rate (60 here); encoding all of it is what pinned the CPU.
+            let next_pts = Arc::new(AtomicU64::new(0));
+            chain_sink.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let Some(gst::PadProbeData::Buffer(buffer)) = info.data.as_ref() else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let Some(pts) = buffer.pts().map(|pts| pts.nseconds()) else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let due = next_pts.load(Ordering::Acquire);
+                if due != 0 && pts + 5_000_000 < due {
+                    info.data.take();
+                    return gst::PadProbeReturn::Handled;
+                }
+                next_pts.store(pts.saturating_add(33_333_333), Ordering::Release);
+                gst::PadProbeReturn::Ok
+            });
+        }
         // Shared timeline. Both tracks start at one frame step, then advance
         // at a fixed cadence (30 fps video, one codec frame of audio). The
         // capture clock is already seconds ahead when recording begins;
@@ -956,12 +1151,11 @@ fn pad_feeds_preview(pad: &gst::Pad) -> bool {
 }
 
 impl Source {
-    /// Stops the preview branch once recording begins. Converting every
-    /// BGRA frame to RGBA for an unused preview is most of the applet's
-    /// CPU cost during a recording.
-    fn drop_preview(&self, keep: &gst::Pad) {
+    /// Drops the still-frame branch. `keep` is the encoder pad, when one
+    /// is already linked, so a later call does not detach the recording.
+    fn drop_preview(&self, keep: Option<&gst::Pad>) {
         for pad in self.tee.src_pads() {
-            if pad == *keep || !pad_feeds_preview(&pad) {
+            if keep.is_some_and(|keep| pad == *keep) || !pad_feeds_preview(&pad) {
                 continue;
             }
             let Some(peer) = pad.peer() else {
@@ -1030,7 +1224,7 @@ impl Active {
                 branch.abandon(source.pipeline.clone());
                 continue;
             }
-            source.drop_preview(&branch.tee_pad);
+            source.drop_preview(Some(&branch.tee_pad));
             let video_frames_seen = branch.video_frames.load(Ordering::Acquire);
             return Ok((
                 Self {
@@ -1454,6 +1648,7 @@ pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::str::FromStr;
 
     #[test]
     fn stall_watchdog_trips_only_when_frames_stop() {
@@ -1557,6 +1752,30 @@ mod tests {
     }
 
     #[test]
+    fn gpu_frames_stay_on_the_gpu_until_a_crop_needs_pixels() {
+        gst::init().unwrap();
+        let nvidia = encoder::CANDIDATES[0];
+        let head = super::encoder_head(true, nvidia, 0, 0, 0, 0);
+        assert_eq!(head, "glupload ! ");
+        let cropped = super::encoder_head(true, nvidia, 8, 4, 2, 6);
+        assert!(cropped.starts_with("gldownload ! videoconvert"));
+        assert!(cropped.contains("videocrop left=8 top=4 right=2 bottom=6"));
+        assert!(!cropped.contains("glupload"));
+        let cpu = *encoder::CANDIDATES.last().unwrap();
+        assert_eq!(super::encoder_head(false, cpu, 0, 0, 0, 0), "");
+        assert!(super::encoder_head(false, cpu, 1, 0, 0, 0).starts_with("videocrop"));
+        let caps = gst::Caps::from_str("video/x-raw(memory:DMABuf),format=RGBA").unwrap();
+        assert!(super::gpu_memory(&caps));
+        let plain = gst::Caps::from_str("video/x-raw,format=RGBA").unwrap();
+        assert!(!super::gpu_memory(&plain));
+        let chain = format!(
+            "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! {head}{}",
+            encoder::chain(nvidia)
+        );
+        gst::parse::bin_from_description(&chain, true).expect("gpu record chain");
+    }
+
+    #[test]
     fn thumbnail_shrinks_wide_frames_and_keeps_small_ones() {
         let snapshot = Snapshot {
             width: 4,
@@ -1606,6 +1825,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
+            gpu_frames: false,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -1711,6 +1931,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
+            gpu_frames: false,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -1798,6 +2019,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
+            gpu_frames: false,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -1910,6 +2132,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
+            gpu_frames: false,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
