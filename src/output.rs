@@ -22,9 +22,14 @@ impl Output {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
+        let container = destination
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("mkv")
+            .to_lowercase();
         let file = tempfile::Builder::new()
             .prefix(".clippy-cord-")
-            .suffix(".mkv.part")
+            .suffix(format!(".{container}.part").as_str())
             .tempfile_in(parent)
             .context("Cannot create the recording file. Check the folder and available space.")?;
         Ok(Self {

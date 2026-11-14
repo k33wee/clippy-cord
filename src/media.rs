@@ -306,10 +306,23 @@ impl Source {
             ),
             true,
         )?;
-        let mux = gst::ElementFactory::make("matroskamux")
-            .name(format!("clippy-cord-mux-{attempt}"))
-            .property("writing-app", "Clippy Cord")
-            .build()?;
+        // MP4 is the default container (broadest player support); Matroska
+        // stays available from the file picker. MP4 stores H.264 in avc
+        // format and AAC audio, so an h264parse sits in front of the muxer.
+        // The sink writes beside the destination as a ".part" file, so the
+        // container is read from the double extension ("name.mp4.part").
+        let name = destination.to_string_lossy().to_lowercase();
+        let is_mp4 = name.ends_with(".mp4.part") || name.ends_with(".mp4");
+        let mux = if is_mp4 {
+            gst::ElementFactory::make("mp4mux")
+                .name(format!("clippy-cord-mux-{attempt}"))
+                .build()?
+        } else {
+            gst::ElementFactory::make("matroskamux")
+                .name(format!("clippy-cord-mux-{attempt}"))
+                .property("writing-app", "Clippy Cord")
+                .build()?
+        };
         // sync=false: a file writer must never wait on the pipeline clock,
         // including when posting EOS after finalize.
         let sink = gst::ElementFactory::make("filesink")
@@ -321,10 +334,18 @@ impl Source {
             )
             .property("sync", false)
             .build()?;
+        let mut elements = vec![chain.clone().upcast(), sink.clone().upcast()];
         self.pipeline.add_many([chain.upcast_ref(), &mux, &sink])?;
-        gst::Element::link_many([chain.upcast_ref(), &mux, &sink])?;
-        let mut elements = vec![chain.clone().upcast(), mux.clone(), sink.upcast()];
-        elements.extend(add_audio(&self.pipeline, &mux, audio, gate)?);
+        if is_mp4 {
+            let parse = gst::ElementFactory::make("h264parse").build()?;
+            self.pipeline.add_many([&parse])?;
+            gst::Element::link_many([chain.upcast_ref(), &parse, &mux, &sink])?;
+            elements.push(parse.upcast());
+        } else {
+            gst::Element::link_many([chain.upcast_ref(), &mux, &sink])?;
+        }
+        elements.push(mux.clone().upcast());
+        elements.extend(add_audio(&self.pipeline, &mux, audio, gate, is_mp4)?);
         // Bring every branch element up to the pipeline's state BEFORE the tee
         // starts feeding it: CUDA negotiation fails if buffers arrive while
         // elements are still mid-transition.
@@ -501,6 +522,7 @@ fn add_audio(
     mux: &gst::Element,
     devices: &[String],
     gate: &Arc<AtomicBool>,
+    mp4: bool,
 ) -> Result<Vec<gst::Element>> {
     if devices.is_empty() {
         return Ok(Vec::new());
@@ -538,7 +560,7 @@ fn add_audio(
                 }
             });
     }
-    let mut added = mix_audio(pipeline, mux, &sources)?;
+    let mut added = mix_audio(pipeline, mux, &sources, mp4)?;
     added.extend(sources.iter().cloned());
     Ok(added)
 }
@@ -549,6 +571,7 @@ fn mix_audio(
     pipeline: &gst::Pipeline,
     mux: &gst::Element,
     sources: &[gst::Element],
+    mp4: bool,
 ) -> Result<Vec<gst::Element>> {
     // ignore-inactive-pads stays FALSE: with it enabled the mixer can close
     // its output before a slow (cold/suspended) source ever activates, which
@@ -557,8 +580,16 @@ fn mix_audio(
     let mix = gst::ElementFactory::make("audiomixer")
         .property("latency", 100_000_000u64)
         .build()?;
+    let encoder = if mp4 {
+        // MP4 pairs H.264 with AAC; Opus in MP4 is poorly supported.
+        "voaacenc bitrate=160000 ! aacparse"
+    } else {
+        "opusenc bitrate=160000"
+    };
     let tail = gst::parse::bin_from_description(
-        "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=160000 ! queue",
+        &format!(
+            "audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! {encoder} ! queue"
+        ),
         true,
     )?;
     pipeline.add_many([&mix, tail.upcast_ref()])?;
@@ -1054,6 +1085,114 @@ mod tests {
         );
     }
 
+    /// MP4 container: h264parse in front of the muxer, MP4-shaped output.
+    #[test]
+    fn records_mp4_with_aac_and_finalizes() {
+        gst::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("test.mp4");
+
+        // A stand-in source shaped like the portal preview: test frames, tee,
+        // and a paused parked state before recording.
+        let pipeline = gst::Pipeline::default();
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let tee = gst::ElementFactory::make("tee").build().unwrap();
+        let preview = gst::parse::bin_from_description(
+            "queue ! videoconvert ! video/x-raw,format=RGBA ! appsink max-buffers=1 drop=true sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline
+            .add_many([&source, &convert, &tee, preview.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([&source, &convert, &tee, preview.upcast_ref()]).unwrap();
+        let record_source = Source {
+            pipeline: pipeline.clone(),
+            tee: tee.clone(),
+            record_pad: OnceLock::new(),
+            width: 320,
+            height: 240,
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            capture: None,
+        };
+        record_source.set_state(gst::State::Playing).unwrap();
+
+        let audio: Vec<String> = Vec::new();
+        let (active, encoder) = Active::start(
+            Arc::new(record_source),
+            &destination,
+            &audio,
+            Crop {
+                left: 32,
+                top: 24,
+                width: 256,
+                height: 192,
+            },
+            &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
+        )
+        .unwrap();
+        assert!(!encoder.hardware);
+
+        let mut active = active;
+        std::thread::sleep(Duration::from_millis(700));
+        active.pause().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        active.resume().unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+
+        let path = active.finish(false).unwrap();
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .expect("Install ffmpeg for media tests");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        let streams = metadata["streams"].as_array().unwrap();
+        let video = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
+        assert_eq!(video["codec_name"], "h264");
+        assert_eq!(video["width"], 256);
+        assert_eq!(video["height"], 192);
+        let duration: f64 = metadata["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1.1..1.9).contains(&duration), "pause leaked: {duration}s");
+        // MP4 pairs the video track with AAC audio; this run has none
+        // selected, so only the container/codec shape is asserted here.
+        assert_eq!(
+            metadata["format"]["format_name"].as_str().unwrap(),
+            "mov,mp4,m4a,3gp,3g2,mj2"
+        );
+        let decoded = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+    }
+
     /// Multiple simultaneous audio sources are mixed into one stereo track at
     /// safe levels, and a muxer finalized via its sink pads publishes a
     /// decodable file without a pipeline-wide EOS.
@@ -1081,7 +1220,7 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let _ = mix_audio(&pipeline, &mux, &sources).unwrap();
+        let _ = mix_audio(&pipeline, &mux, &sources, false).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         pipeline.set_state(gst::State::Paused).unwrap();

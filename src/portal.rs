@@ -154,7 +154,7 @@ pub fn validate_destination(path: &std::path::Path) -> Result<()> {
 
 pub async fn choose_file() -> Result<Option<PathBuf>> {
     let name = format!(
-        "Clippy Cord {}.mkv",
+        "Clippy Cord {}.mp4",
         chrono::Local::now().format("%Y-%m-%d %H-%M-%S")
     );
     let response = match SelectedFiles::save_file()
@@ -162,6 +162,7 @@ pub async fn choose_file() -> Result<Option<PathBuf>> {
         .accept_label("Use this file")
         .current_name(name.as_str())
         .modal(true)
+        .filter(FileFilter::new("MP4 video (.mp4)").glob("*.mp4"))
         .filter(FileFilter::new("Matroska video (.mkv)").glob("*.mkv"))
         .send()
         .await
@@ -180,13 +181,14 @@ pub async fn choose_file() -> Result<Option<PathBuf>> {
                 .to_file_path()
                 .map_err(|_| anyhow::anyhow!("Choose a local file for the recording."))?;
             if path.extension().is_none() {
-                path.set_extension("mkv");
+                path.set_extension("mp4");
             }
-            if !path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"))
-            {
-                bail!("Recordings use Matroska video. Choose a filename ending in .mkv.");
+            if !path.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("mp4") || ext.eq_ignore_ascii_case("mkv")
+            }) {
+                bail!(
+                    "Recordings use MP4 (.mp4) or Matroska (.mkv). Choose a filename ending in one of those."
+                );
             }
             validate_destination(&path)?;
             Ok(Some(path))

@@ -447,7 +447,10 @@ impl Application for Applet {
                     .map(|source| source.name.clone())
                     .collect();
                 let source = self.source.as_ref().unwrap().clone();
-                let destination = self.destination.as_ref().unwrap().clone();
+                let destination = match &self.destination {
+                    Some(path) => path.clone(),
+                    None => self.auto_destination(),
+                };
                 let crop = self.crop.unwrap();
                 self.error = None;
                 self.saved = None;
@@ -531,10 +534,29 @@ impl Applet {
         self.editable()
             && self.source.is_some()
             && self.crop.is_some()
-            && self.destination.is_some()
             && self.controller.is_some()
             && !self.encoders.is_empty()
             && !self.audio_loading
+    }
+
+    /// A ready-to-use destination in Videos with a timestamped name, bumped
+    /// past any existing file: recordings never overwrite anything.
+    fn auto_destination(&self) -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let folder = {
+            let videos = home.join("Videos");
+            if videos.is_dir() { videos } else { home }
+        };
+        let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
+        let mut path = folder.join(format!("Clippy Cord {stamp}.mp4"));
+        let mut suffix = 2;
+        while path.exists() {
+            path = folder.join(format!("Clippy Cord {stamp} ({suffix}).mp4"));
+            suffix += 1;
+        }
+        path
     }
 
     fn clear_target(&mut self) {
@@ -757,17 +779,16 @@ impl Applet {
                             .as_ref()
                             .map(|path| path.display().to_string())
                             .unwrap_or_else(|| {
-                                "Choose a file before starting. Matroska (.mkv) video.".into()
+                                format!(
+                                    "Videos/Clippy Cord {}.mp4 (automatic)",
+                                    chrono::Local::now().format("%Y-%m-%d %H-%M-%S")
+                                )
                             }),
                     ))
                     .push(
-                        button::standard(if self.destination.is_some() {
-                            "Change file..."
-                        } else {
-                            "Choose file..."
-                        })
-                        .width(Length::Fill)
-                        .on_press_maybe(editable.then_some(Message::ChooseFile)),
+                        button::standard("Change file...")
+                            .width(Length::Fill)
+                            .on_press_maybe(editable.then_some(Message::ChooseFile)),
                     ),
             );
         } else {
