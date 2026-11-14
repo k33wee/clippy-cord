@@ -622,6 +622,24 @@ fn mix_audio(
     pipeline.add_many([&mix, tail.upcast_ref()])?;
     gst::Element::link_many([&mix, tail.upcast_ref(), mux])?;
     let mut added = vec![mix.clone(), tail.upcast()];
+    // A silent live source keeps the mix flowing even when every selected
+    // device is suspended or starts late: monitor sources only produce while
+    // their sink plays, and a mix that waits forever trips the MP4 muxer
+    // ("could not multiplex stream") and stalls Matroska. Real sources join
+    // the same mix as they wake up.
+    let silence = gst::parse::bin_from_description(
+        "audiotestsrc is-live=true wave=silence ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! queue max-size-time=200000000 max-size-bytes=0 max-size-buffers=0",
+        true,
+    )?;
+    pipeline.add_many([&silence])?;
+    let mix_sink = mix
+        .request_pad_simple("sink_%u")
+        .context("Audiomixer has no free input")?;
+    silence
+        .static_pad("src")
+        .context("Silence branch has no output")?
+        .link(&mix_sink)?;
+    added.push(silence.upcast());
     for source in sources {
         let conversion = gst::parse::bin_from_description(
             &format!(
