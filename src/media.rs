@@ -314,8 +314,12 @@ impl Source {
         let name = destination.to_string_lossy().to_lowercase();
         let is_mp4 = name.ends_with(".mp4.part") || name.ends_with(".mp4");
         let mux = if is_mp4 {
+            // Fragmented MP4: each second is a self-contained moof, which
+            // tolerates live timestamp bases that confuse monolithic sample
+            // tables, and keeps partial recordings playable after a crash.
             gst::ElementFactory::make("mp4mux")
                 .name(format!("clippy-cord-mux-{attempt}"))
+                .property("fragment-duration", 1000u32)
                 .build()?
         } else {
             gst::ElementFactory::make("matroskamux")
@@ -379,13 +383,36 @@ impl Source {
         // Shared video anchor: video seeds it with its first frame's running
         // time; audio pads drop pre-roll until it exists, then start at the
         // same base so both tracks share one timeline no matter what clock
-        // each live source timestamps on.
-        let anchor = Arc::new(AtomicU64::new(0));
+        // each live source timestamps on. MP4 muxers store sample offsets in
+        // narrow per-track fields and garble large bases (days-of-uptime
+        // start times), so there the anchor is a fixed small base instead.
+        // Matroska keeps the original: stamps below a pad's own segment
+        // start stall its collectpads.
+        let anchor = Arc::new(AtomicU64::new(if is_mp4 { 500_000_000 } else { 0 }));
+        let debug = std::env::var("CLIPPY_TRACE").is_ok();
         for pad in mux.sink_pads() {
             let is_audio = pad.name().starts_with("audio");
             let anchor = anchor.clone();
             let clock = Arc::new(PadClock::new());
+            let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let seen_p = seen.clone();
+            let dbg = debug;
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let n = seen_p.fetch_add(1, Ordering::Relaxed);
+                if dbg && n < 6 {
+                    let stamp = if let Some(gst::PadProbeData::Buffer(b)) = info.data.as_ref() {
+                        b.pts()
+                    } else {
+                        None
+                    };
+                    eprintln!(
+                        "TRACE mux-pad {} buffer#{} orig_pts={:?} final_pts={:?}",
+                        if is_audio { "audio" } else { "video" },
+                        n,
+                        stamp,
+                        stamp.map(|_| ())
+                    );
+                }
                 // Take the buffer out of the probe info (owned): mutating
                 // through a shared reference silently fails on shared audio
                 // buffers and leaves the source timestamps in the file.
@@ -1043,6 +1070,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(700));
 
         let path = active.finish(false).unwrap();
+        let _ = std::fs::copy(&path, "/tmp/clippy-mp4-unit.mp4");
         let probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -1083,6 +1111,76 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&decoded.stderr)
         );
+    }
+
+    /// Real microphone through the full attach path with an MP4 destination
+    /// and a synthetic video stand-in: reproduces the container/audio
+    /// interaction without the desktop portal. Run with:
+    /// CLIPPY_TRACE=1 cargo test records_mp4_with_real_mic -- --ignored --nocapture
+    #[test]
+    #[ignore = "uses the real USB microphone"]
+    fn records_mp4_with_real_mic() {
+        gst::init().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("test-mic.mp4");
+        let pipeline = gst::Pipeline::default();
+        let source = gst::ElementFactory::make("videotestsrc")
+            .property("is-live", true)
+            .build()
+            .unwrap();
+        let convert = gst::ElementFactory::make("videoconvert").build().unwrap();
+        let tee = gst::ElementFactory::make("tee").build().unwrap();
+        let preview = gst::parse::bin_from_description(
+            "queue ! videoconvert ! video/x-raw,format=RGBA ! appsink max-buffers=1 drop=true sync=false",
+            true,
+        )
+        .unwrap();
+        pipeline
+            .add_many([&source, &convert, &tee, preview.upcast_ref()])
+            .unwrap();
+        gst::Element::link_many([&source, &convert, &tee, preview.upcast_ref()]).unwrap();
+        let record_source = Source {
+            pipeline: pipeline.clone(),
+            tee: tee.clone(),
+            record_pad: OnceLock::new(),
+            width: 320,
+            height: 240,
+            fd: std::fs::File::open("/dev/null").unwrap().into(),
+            capture: None,
+        };
+        record_source.set_state(gst::State::Playing).unwrap();
+        let audio = vec!["alsa_input.usb-0c76_USB_PnP_Audio_Device-00.mono-fallback".to_string()];
+        let (active, _) = Active::start(
+            Arc::new(record_source),
+            &destination,
+            &audio,
+            Crop {
+                left: 0,
+                top: 0,
+                width: 320,
+                height: 240,
+            },
+            &[encoder::CANDIDATES[encoder::CANDIDATES.len() - 1]],
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        let path = active.finish(false).unwrap();
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_streams", "-of", "json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&probe.stdout));
+        let metadata: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+        for stream in metadata["streams"].as_array().unwrap() {
+            eprintln!(
+                "stream {} {} start {} dur {}",
+                stream["codec_name"].as_str().unwrap_or("?"),
+                stream["codec_type"].as_str().unwrap_or("?"),
+                stream["start_time"].as_str().unwrap_or("?"),
+                stream["duration"].as_str().unwrap_or("?")
+            );
+        }
     }
 
     /// MP4 container: h264parse in front of the muxer, MP4-shaped output.

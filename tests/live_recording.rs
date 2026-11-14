@@ -79,7 +79,12 @@ async fn live_mic_recording_lands_on_the_video_timeline() {
     assert_eq!(selected.len(), 1, "USB PnP microphone not visible");
 
     let output_dir = tempfile::tempdir().unwrap();
-    let destination: PathBuf = output_dir.path().join("clippy-cord-mic.mkv");
+    let mp4 = std::env::var("CLIPPY_MP4").is_ok();
+    let destination: PathBuf = output_dir.path().join(if mp4 {
+        "clippy-cord-mic.mp4"
+    } else {
+        "clippy-cord-mic.mkv"
+    });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (names_tx, names_rx) = mpsc::channel();
     std::thread::spawn(move || {
