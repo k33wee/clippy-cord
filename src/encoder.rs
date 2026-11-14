@@ -1,3 +1,5 @@
+use std::{sync::mpsc, time::Duration};
+
 use anyhow::{Context, Result, bail};
 use gst::prelude::*;
 
@@ -15,7 +17,7 @@ pub const CANDIDATES: &[Encoder] = &[
         factory: "nvh264enc",
         label: "NVIDIA NVENC - GPU conversion",
         conversion: "cudaupload ! cudaconvert ! video/x-raw(memory:CUDAMemory),format=NV12",
-        options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60 b-frames=0",
+        options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60 bframes=0",
         hardware: true,
     },
     Encoder {
@@ -43,14 +45,17 @@ pub const CANDIDATES: &[Encoder] = &[
         factory: "nvh264enc",
         label: "NVIDIA NVENC",
         conversion: "videoconvert n-threads=2 ! video/x-raw,format=NV12",
-        options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60 b-frames=0",
+        options: "preset=hp rc-mode=cbr bitrate=12000 gop-size=60 bframes=0",
         hardware: true,
     },
+    // Used only when every GPU encoder failed. Scale first (smaller pixels,
+    // then the color convert) and keep a single encode thread so this path
+    // cannot pin the desktop. Frames that already fit stay at their own size.
     Encoder {
         factory: "x264enc",
-        label: "CPU - fast fallback",
-        conversion: "videoconvert n-threads=2 ! video/x-raw,format=I420",
-        options: "speed-preset=ultrafast tune=zerolatency pass=qual quantizer=20 key-int-max=60 threads=2",
+        label: "CPU - light fallback",
+        conversion: "videoscale n-threads=1 ! video/x-raw,width=[1,1280],height=[1,720] ! videoconvert n-threads=1 ! video/x-raw,format=I420",
+        options: "speed-preset=ultrafast tune=zerolatency pass=qual quantizer=20 key-int-max=60 threads=1 sliced-threads=true qos=true",
         hardware: false,
     },
 ];
@@ -63,6 +68,10 @@ pub fn chain(encoder: Encoder) -> String {
 }
 
 pub fn probe(encoder: Encoder) -> Result<()> {
+    probe_within(encoder, 6)
+}
+
+fn probe_within(encoder: Encoder, seconds: u64) -> Result<()> {
     if gst::ElementFactory::find(encoder.factory).is_none() {
         bail!("{} is not installed", encoder.factory);
     }
@@ -80,7 +89,7 @@ pub fn probe(encoder: Encoder) -> Result<()> {
         let bus = pipeline.bus().context("Encoder has no message bus")?;
         let message = bus
             .timed_pop_filtered(
-                gst::ClockTime::from_seconds(6),
+                gst::ClockTime::from_seconds(seconds),
                 &[gst::MessageType::Eos, gst::MessageType::Error],
             )
             .context("Encoder did not produce frames in time")?;
@@ -95,8 +104,44 @@ pub fn probe(encoder: Encoder) -> Result<()> {
             _ => unreachable!(),
         }
     })();
-    let _ = pipeline.set_state(gst::State::Null);
+    // A wedged NVENC session never finishes NULL. Bound it so the probe cannot
+    // pin the recorder thread the way a stalled recording used to.
+    null_bounded(pipeline, Duration::from_secs(2));
     result
+}
+
+fn null_bounded(pipeline: gst::Pipeline, timeout: Duration) {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("clippy-cord-teardown".into())
+        .spawn(move || {
+            let _ = pipeline.set_state(gst::State::Null);
+            let _ = tx.send(());
+        });
+    let _ = rx.recv_timeout(timeout);
+}
+
+/// One more pass over NVENC when the startup probe ran while the GPU was busy.
+/// Stops at the first encoder that produces frames so recording is not stuck
+/// on the CPU fallback for the rest of the session.
+pub fn retry_nvidia() -> Vec<Encoder> {
+    let mut found = Vec::new();
+    for encoder in CANDIDATES
+        .iter()
+        .copied()
+        .filter(|encoder| encoder.factory == "nvh264enc")
+    {
+        match probe_within(encoder, 3) {
+            Ok(()) => {
+                found.push(encoder);
+                break;
+            }
+            Err(error) => {
+                eprintln!("Encoder {} still unavailable: {error:#}", encoder.label);
+            }
+        }
+    }
+    found
 }
 
 /// Factory presence is insufficient: drivers/plugins can exist without a
