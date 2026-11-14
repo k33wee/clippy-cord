@@ -23,6 +23,7 @@ pub(super) fn shortcut(app: &Applet) -> Element<'_, Message> {
             // The applet theme is transparent. Paint the real window color so
             // the card stays readable without blurring the desktop.
             .class(theme::Container::custom(|theme| {
+                // Opaque fill. The flag asks the theme for a transparent background.
                 theme::Container::background(theme.cosmic(), false)
             })),
     )
@@ -34,6 +35,7 @@ pub(super) fn shortcut(app: &Applet) -> Element<'_, Message> {
     .into()
 }
 
+#[must_use]
 pub(super) fn shortcut_input_zone(surface: cosmic::iced::Size) -> cosmic::iced::Rectangle {
     let width = SHORTCUT_WIDTH.min(surface.width);
     let height = SHORTCUT_HEIGHT.min(surface.height);

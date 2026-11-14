@@ -25,7 +25,10 @@ pub(super) fn page(app: &Applet) -> Element<'_, Message> {
         let selected = app.selected_audio.contains(&source.name);
         let toggle = if editable {
             let name = source.name.clone();
-            Some(move |value| Message::AudioToggled(name.clone(), value))
+            Some(move |value| Message::AudioToggled {
+                name: name.clone(),
+                enabled: value,
+            })
         } else {
             None
         };

@@ -7,7 +7,6 @@ use std::hash::{Hash, Hasher};
 
 use crate::app::Message;
 use cosmic::iced::Subscription;
-use cosmic::iced::futures::SinkExt;
 use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::stream::channel;
 
@@ -32,6 +31,8 @@ struct ToggleService {
 #[zbus::interface(name = "io.github.k33wee.ClippyCord")]
 impl ToggleService {
     async fn toggle(&self) {
+        use cosmic::iced::futures::SinkExt;
+
         let mut output = self.output.clone();
         let _ = output.send(Message::ToggleViaIpc).await;
     }

@@ -10,7 +10,7 @@ pub(super) fn page() -> Element<'static, Message> {
         .align_x(Alignment::Center)
         .width(Length::Fill)
         .push(
-            widget::icon::from_svg_bytes(include_bytes!("../../../resources/icon.svg"))
+            widget::icon::from_svg_bytes(include_bytes!("../../../../resources/icon.svg"))
                 .symbolic(true)
                 .icon()
                 .size(48),

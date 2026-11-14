@@ -1,26 +1,18 @@
-use std::{
-    fmt,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
-    path::PathBuf,
-    str::FromStr,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
-    time::{Duration, Instant},
-};
+use std::fmt;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use gst::prelude::*;
 use gst_video::prelude::*;
 
-use crate::{
-    encoder::{self, Encoder},
-    geometry::Crop,
-    output::Output,
-    portal::Capture,
-};
+use crate::encoder::{self, Encoder};
+use crate::geometry::Crop;
+use crate::output::Output;
+use crate::portal::Capture;
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -77,9 +69,9 @@ pub struct Source {
     record_pad: OnceLock<gst::Pad>,
     width: u32,
     height: u32,
-    /// Frames are DMA-BUF or GL memory. The encoder must not pull them
-    /// through a CPU colorspace conversion.
-    gpu_frames: bool,
+    /// Negotiated capture memory. GPU frames must not go through a CPU
+    /// colorspace conversion.
+    frame_memory: FrameMemory,
     /// Keeps the single portal remote open for the capture's lifetime; the
     /// pipeline must reach NULL before this closes. Taken in Drop and closed
     /// on the teardown thread, after NULL, so a wedged encoder cannot block
@@ -234,14 +226,23 @@ pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
     let node = capture.node.to_string();
     // Prefer the compositor's DMA-BUF. Copying 3440x1440 at the display rate
     // into system memory, then converting it, was the recording's CPU cost.
-    let built = match build_capture(raw, &node, true) {
+    // A played pipewiresrc owns the portal's only stream, so a failed import
+    // is not opened a second time.
+    let built = match build_capture(raw, &node, CapturePath::Import) {
         Ok(built) => built,
-        Err(error) => {
-            eprintln!(
-                "Direct capture import failed ({error:#}). Copying frames on the CPU instead."
-            );
-            build_capture(raw, &node, false)?
-        }
+        Err(failure) => match failure.stage {
+            CaptureStage::Unused => {
+                eprintln!(
+                    "Direct capture import is unavailable ({}). Copying frames on the CPU instead.",
+                    failure.error
+                );
+                match build_capture(raw, &node, CapturePath::Copy) {
+                    Ok(built) => built,
+                    Err(failure) => return Err(failure.error),
+                }
+            }
+            CaptureStage::Started => return Err(failure.error),
+        },
     };
     let source = Source {
         pipeline: built.pipeline,
@@ -249,7 +250,7 @@ pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
         record_pad: OnceLock::new(),
         width: built.snapshot.width,
         height: built.snapshot.height,
-        gpu_frames: built.gpu_frames,
+        frame_memory: built.frame_memory,
         fd: Some(fd),
         capture: Some(capture),
     };
@@ -257,48 +258,92 @@ pub fn open(capture: Arc<Capture>) -> Result<(Source, Snapshot)> {
     Ok((source, built.snapshot))
 }
 
+/// How `pipewiresrc` takes frames from the portal stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CapturePath {
+    /// Keep the compositor buffer on the GPU.
+    Import,
+    /// Copy each frame into system memory.
+    Copy,
+}
+
+/// Whether a failed capture may try the other path on the same portal fd.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureStage {
+    /// `pipewiresrc` never reached PLAYING, so the fd is still unused.
+    Unused,
+    /// The portal stream is already claimed. Another open receives nothing.
+    Started,
+}
+
+struct CaptureFailure {
+    stage: CaptureStage,
+    error: anyhow::Error,
+}
+
+/// Samples a DMA-BUF into a 2D GL texture.
+///
+/// The portal buffer arrives as an `external-oes` texture. `cudaupload` and
+/// `gldownload` both read that target as black. `glcolorconvert` is the pass
+/// that samples it, and the result stays in GL memory.
+const SAMPLED_TEXTURE: &str = concat!(
+    "glupload ! glcolorconvert ! ",
+    "video/x-raw(memory:GLMemory),format=BGRA,texture-target=2D ! "
+);
+
+/// Where negotiated capture frames live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameMemory {
+    Gpu,
+    System,
+}
+
 struct Opened {
     pipeline: gst::Pipeline,
     tee: gst::Element,
     snapshot: Snapshot,
-    gpu_frames: bool,
+    frame_memory: FrameMemory,
 }
 
-fn build_capture(fd: RawFd, node: &str, import: bool) -> Result<Opened> {
+fn build_capture(fd: RawFd, node: &str, path: CapturePath) -> Result<Opened, CaptureFailure> {
+    use std::str::FromStr;
+
     let pipeline = gst::Pipeline::default();
-    let source = gst::ElementFactory::make("pipewiresrc")
-        .property("fd", fd)
-        .property("path", node)
-        .property("do-timestamp", true)
-        .property("keepalive-time", 1000i32)
-        .property("always-copy", !import)
-        .property("max-buffers", 6i32)
-        .build()
-        .context("PipeWire capture is unavailable. Install gstreamer1.0-pipewire.")?;
-    let tee = gst::ElementFactory::make("tee").build()?;
-    let queue = gst::parse::bin_from_description(
-        "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
-        true,
-    )?;
-    let preview = gst::parse::bin_from_description(
-        if import {
-            "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! glupload ! gldownload ! videoconvert n-threads=1 ! video/x-raw,format=RGBA ! appsink name=preview max-buffers=1 drop=true sync=false"
-        } else {
-            "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! videoconvert n-threads=1 ! video/x-raw,format=RGBA ! appsink name=preview max-buffers=1 drop=true sync=false"
-        },
-        true,
-    )?;
-    // Keeps the tee linked after the still is discarded. An unlinked tee
-    // errors the capture thread, and this sink only drops the buffer.
-    let keepalive = gst::parse::bin_from_description(
-        "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! fakesink sync=false async=false",
-        true,
-    )?;
-    let failed = |pipeline: gst::Pipeline, error: anyhow::Error| -> anyhow::Error {
-        retire(pipeline);
-        error
-    };
-    let link = (|| -> Result<()> {
+    let prepared = (|| -> Result<gst::Element> {
+        let source = gst::ElementFactory::make("pipewiresrc")
+            .property("fd", fd)
+            .property("path", node)
+            .property("do-timestamp", true)
+            .property("keepalive-time", 1000i32)
+            .property("always-copy", path == CapturePath::Copy) // Copy pulls each frame into RAM.
+            .property("max-buffers", 6i32)
+            .build()
+            .context("PipeWire capture is unavailable. Install gstreamer1.0-pipewire.")?;
+        let tee = gst::ElementFactory::make("tee").build()?;
+        let queue = ghost_bin(
+            "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
+        )?;
+        let preview_description = match path {
+            CapturePath::Import => format!(
+                "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 {SAMPLED_TEXTURE}gldownload ! videoconvert n-threads=1 ! \
+                 video/x-raw,format=RGBA ! \
+                 appsink name=preview max-buffers=1 drop=true sync=false"
+            ),
+            CapturePath::Copy => concat!(
+                "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! ",
+                "videorate drop-only=true ! video/x-raw,framerate=30/1 ! ",
+                "videoconvert n-threads=1 ! video/x-raw,format=RGBA ! ",
+                "appsink name=preview max-buffers=1 drop=true sync=false"
+            )
+            .to_string(),
+        };
+        let preview = ghost_bin(&preview_description)?;
+        // Keeps the tee linked after the still is discarded. An unlinked tee
+        // errors the capture thread, and this sink only drops the buffer.
+        let keepalive = ghost_bin(
+            "queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! fakesink sync=false async=false",
+        )?;
         pipeline.add_many([
             &source,
             queue.upcast_ref(),
@@ -306,7 +351,7 @@ fn build_capture(fd: RawFd, node: &str, import: bool) -> Result<Opened> {
             preview.upcast_ref(),
             keepalive.upcast_ref(),
         ])?;
-        if import {
+        if path == CapturePath::Import {
             let filter = gst::ElementFactory::make("capsfilter")
                 .property(
                     "caps",
@@ -317,9 +362,8 @@ fn build_capture(fd: RawFd, node: &str, import: bool) -> Result<Opened> {
             pipeline.add(&filter)?;
             gst::Element::link_many([&source, queue.upcast_ref(), &filter, &tee])?;
         } else {
-            let rate = gst::parse::bin_from_description(
+            let rate = ghost_bin(
                 "videorate drop-only=true ! video/x-raw,framerate=30/1 ! videoconvert n-threads=1",
-                true,
             )?;
             pipeline.add(rate.upcast_ref::<gst::Element>())?;
             gst::Element::link_many([
@@ -331,54 +375,93 @@ fn build_capture(fd: RawFd, node: &str, import: bool) -> Result<Opened> {
         }
         tee.link(preview.upcast_ref::<gst::Element>())?;
         tee.link(keepalive.upcast_ref::<gst::Element>())?;
-        pipeline.set_state(gst::State::Playing)?;
-        Ok(())
+        Ok(tee)
     })();
-    if let Err(error) = link {
-        return Err(failed(pipeline, error));
+    let tee = match prepared {
+        Ok(tee) => tee,
+        Err(error) => return Err(capture_failure(pipeline, CaptureStage::Unused, error)),
+    };
+    if let Err(error) = pipeline.set_state(gst::State::Playing) {
+        return Err(capture_failure(
+            pipeline,
+            CaptureStage::Started,
+            anyhow::anyhow!("Capture pipeline could not start: {error}"),
+        ));
     }
-    let appsink = pipeline
+    let appsink = match pipeline
         .by_name("preview")
         .and_then(|element| element.downcast::<gst_app::AppSink>().ok())
-        .context("Preview sink missing");
-    let appsink = match appsink {
+        .context("Preview sink missing")
+    {
         Ok(appsink) => appsink,
-        Err(error) => return Err(failed(pipeline, error)),
+        Err(error) => return Err(capture_failure(pipeline, CaptureStage::Started, error)),
     };
-    let sample = match first_frame(
-        &pipeline,
-        &appsink,
-        Duration::from_secs(if import { 4 } else { 8 }),
-    ) {
+    let (timeout, blanks) = match path {
+        CapturePath::Import => (Duration::from_secs(4), LeadingBlank::Skip),
+        CapturePath::Copy => (Duration::from_secs(8), LeadingBlank::Keep),
+    };
+    let sample = match first_frame(&pipeline, &appsink, timeout, blanks) {
         Ok(sample) => sample,
-        Err(error) => return Err(failed(pipeline, error)),
+        Err(error) => return Err(capture_failure(pipeline, CaptureStage::Started, error)),
     };
     let snapshot = match rgba_frame(&sample) {
         Ok(snapshot) => snapshot,
-        Err(error) => return Err(failed(pipeline, error)),
+        Err(error) => return Err(capture_failure(pipeline, CaptureStage::Started, error)),
     };
+    // A black import is a texture that was never sampled. The portal fd is
+    // already claimed, so this stays on the failed pipeline instead of
+    // opening a second one that receives nothing.
+    if path == CapturePath::Import && frame_is_blank(&snapshot.rgba) {
+        return Err(capture_failure(
+            pipeline,
+            CaptureStage::Started,
+            anyhow::anyhow!("Capture frames were blank. The screen buffer could not be read."),
+        ));
+    }
     let caps = tee.static_pad("sink").and_then(|pad| pad.current_caps());
     if let Some(caps) = caps.as_ref() {
         eprintln!("Capture format: {caps}");
     }
-    let gpu_frames = caps.as_ref().is_some_and(gpu_memory);
+    let frame_memory = if caps.as_ref().is_some_and(gpu_memory) {
+        FrameMemory::Gpu
+    } else {
+        FrameMemory::System
+    };
     Ok(Opened {
         pipeline,
         tee,
         snapshot,
-        gpu_frames,
+        frame_memory,
     })
+}
+
+/// What to do with an all-black frame at the start of the stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeadingBlank {
+    /// Ignore it. An unsampled DMA-BUF is black until the 2D texture exists.
+    Skip,
+    /// Keep it. A copied frame can be a genuinely black picture.
+    Keep,
 }
 
 fn first_frame(
     pipeline: &gst::Pipeline,
     sink: &gst_app::AppSink,
     timeout: Duration,
+    blanks: LeadingBlank,
 ) -> Result<gst::Sample> {
     let deadline = Instant::now() + timeout;
     let bus = pipeline.bus().context("Capture has no bus")?;
+    let mut saw_blank = false;
     while Instant::now() < deadline {
         if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(200)) {
+            if blanks == LeadingBlank::Skip {
+                let snapshot = rgba_frame(&sample)?;
+                if frame_is_blank(&snapshot.rgba) {
+                    saw_blank = true;
+                    continue;
+                }
+            }
             return Ok(sample);
         }
         while let Some(message) = bus.pop() {
@@ -387,11 +470,21 @@ fn first_frame(
             }
         }
     }
+    if saw_blank {
+        bail!("Capture frames were blank. The screen buffer could not be read.");
+    }
     bail!(
         "No frames arrived. If this is a window, leave it visible and choose it again. Minimized windows produce nothing."
     )
 }
 
+#[must_use]
+fn frame_is_blank(frame: &[u8]) -> bool {
+    let (pixels, remainder) = frame.as_chunks::<4>();
+    !pixels.is_empty() && remainder.is_empty() && pixels.iter().all(|pixel| pixel[..3] == [0, 0, 0])
+}
+
+#[must_use]
 fn gpu_memory(caps: &gst::Caps) -> bool {
     (0..caps.size()).any(|index| {
         caps.features(index).is_some_and(|features| {
@@ -401,8 +494,8 @@ fn gpu_memory(caps: &gst::Caps) -> bool {
 }
 
 /// `set_state(NULL)` on a half-started PipeWire pipeline can block. The
-/// pipeline is moved onto a short-lived thread so a failed import cannot
-/// stick the capture that is about to try the copy path.
+/// pipeline is moved onto a short-lived thread so tearing it down cannot
+/// stick the caller.
 fn retire(pipeline: gst::Pipeline) {
     let (tx, rx) = mpsc::channel();
     let _ = std::thread::Builder::new()
@@ -414,29 +507,49 @@ fn retire(pipeline: gst::Pipeline) {
     let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
+fn capture_failure(
+    pipeline: gst::Pipeline,
+    stage: CaptureStage,
+    error: anyhow::Error,
+) -> CaptureFailure {
+    retire(pipeline);
+    CaptureFailure { stage, error }
+}
+
+/// Parses a bin and ghosts its free pads so the caller can link it as one element.
+fn ghost_bin(description: &str) -> Result<gst::Bin> {
+    Ok(gst::parse::bin_from_description(
+        description,
+        true, // Ghost unlinked pads.
+    )?)
+}
+
+#[must_use]
 fn encoder_head(
-    gpu_frames: bool,
+    memory: FrameMemory,
     encoder: Encoder,
     left: u32,
     top: u32,
     right: u32,
     bottom: u32,
 ) -> String {
-    let full = left == 0 && top == 0 && right == 0 && bottom == 0;
+    let full_frame = left == 0 && top == 0 && right == 0 && bottom == 0;
     let crop = format!("videocrop left={left} top={top} right={right} bottom={bottom} ! ");
-    if !gpu_frames {
-        return if full { String::new() } else { crop };
+    if memory == FrameMemory::System {
+        return if full_frame { String::new() } else { crop };
     }
-    // NVIDIA can encode a GL texture. Other encoders, and any crop, need
-    // system memory; that download happens after the rate limit, at 30 fps.
-    if full && encoder.conversion.starts_with("cudaupload") {
-        return "glupload ! ".to_string();
+    // CUDA imports the sampled 2D texture directly. Other encoders, and any
+    // crop, need system memory; that download is only the frames the rate
+    // probe kept.
+    if full_frame && encoder.conversion.starts_with("cudaupload") {
+        return SAMPLED_TEXTURE.to_string();
     }
-    let mut head = "gldownload ! videoconvert n-threads=1 ! ".to_string();
-    if !full {
-        head.push_str(&crop);
+    let downloaded = format!("{SAMPLED_TEXTURE}gldownload ! videoconvert n-threads=1 ! ");
+    if full_frame {
+        downloaded
+    } else {
+        format!("{downloaded}{crop}")
     }
-    head
 }
 
 impl Source {
@@ -497,19 +610,24 @@ impl Source {
         // System-memory frames are rate-limited by videorate. GPU buffers are
         // not: videorate makes them writable, and that downloads every kept
         // DMA-BUF. Those are dropped by a probe instead, which only unrefs.
-        let head = encoder_head(self.gpu_frames, encoder, crop.left, crop.top, right, bottom);
-        let description = if self.gpu_frames {
-            format!(
-                "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! {head}{}",
-                encoder::chain(encoder),
-            )
-        } else {
-            format!(
-                "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! videorate drop-only=true ! video/x-raw,framerate=30/1 ! {head}{}",
-                encoder::chain(encoder),
-            )
+        let head = encoder_head(
+            self.frame_memory,
+            encoder,
+            crop.left,
+            crop.top,
+            right,
+            bottom,
+        );
+        let rate = match self.frame_memory {
+            // videorate makes a buffer writable, which downloads every kept DMA-BUF.
+            FrameMemory::Gpu => "",
+            FrameMemory::System => "videorate drop-only=true ! video/x-raw,framerate=30/1 ! ",
         };
-        let chain = gst::parse::bin_from_description(&description, true)?;
+        let description = format!(
+            "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! {rate}{head}{}",
+            encoder::chain(encoder),
+        );
+        let chain = ghost_bin(&description)?;
         // MP4 is the default container (broadest player support); Matroska
         // stays available from the file picker. MP4 stores H.264 in avc
         // format and AAC audio, so an h264parse sits in front of the muxer.
@@ -586,7 +704,7 @@ impl Source {
                 }
             }
         });
-        if self.gpu_frames {
+        if self.frame_memory == FrameMemory::Gpu {
             // Keep one frame each 33ms. The capture stream is the display
             // rate (60 here); encoding all of it is what pinned the CPU.
             let next_pts = Arc::new(AtomicU64::new(0));
@@ -1291,13 +1409,18 @@ impl Active {
     fn video_stalled(&mut self) -> bool {
         let now = Instant::now();
         let frames = self.branch.video_frames.load(Ordering::Acquire);
-        if self.paused_since.is_some() || frames != self.video_frames_seen {
+        let pace = if self.paused_since.is_some() {
+            RecordingPace::Paused
+        } else {
+            RecordingPace::Running
+        };
+        if pace == RecordingPace::Paused || frames != self.video_frames_seen {
             self.video_frames_seen = frames;
             self.video_progress_at = now;
             return false;
         }
         frames_stalled(
-            false,
+            pace,
             frames,
             self.video_frames_seen,
             self.video_progress_at,
@@ -1305,7 +1428,7 @@ impl Active {
         )
     }
 
-    fn finish(mut self, eos_already: bool) -> Result<PathBuf> {
+    fn finish(mut self, stream_end: StreamEnd) -> Result<PathBuf> {
         if std::env::var("CLIPPY_TRACE").is_ok() {
             eprintln!(
                 "TRACE totals: video_gated={} mix_gated={} mix_push={} mux_push={} audio_push={}",
@@ -1333,7 +1456,7 @@ impl Active {
         let mux_eos = Arc::clone(&self.branch.mux_eos);
         let branch_elements = self.branch.elements.clone();
         let result = (|| {
-            if !eos_already {
+            if stream_end == StreamEnd::Request {
                 // EOS on every muxer sink, each from its own thread. A single
                 // send_event blocks on the pad's stream lock: if one stream is
                 // inside the muxer waiting for the other, the recorder thread
@@ -1411,8 +1534,33 @@ const VIDEO_STALL: Duration = Duration::from_secs(4);
 const FINISH_WAIT: Duration = Duration::from_secs(5);
 const TEARDOWN_WAIT: Duration = Duration::from_secs(2);
 
-fn frames_stalled(paused: bool, frames: u64, seen: u64, progressed: Instant, now: Instant) -> bool {
-    !paused && frames == seen && now.saturating_duration_since(progressed) >= VIDEO_STALL
+/// Whether encoded video is expected to keep arriving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingPace {
+    Running,
+    Paused,
+}
+
+/// Whether the muxer still needs an end-of-stream event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// Ask the muxer to finish, then wait for its end-of-stream.
+    Request,
+    /// An end-of-stream message already arrived on the bus.
+    Reached,
+}
+
+#[must_use]
+fn frames_stalled(
+    pace: RecordingPace,
+    frames: u64,
+    seen: u64,
+    progressed: Instant,
+    now: Instant,
+) -> bool {
+    pace == RecordingPace::Running
+        && frames == seen
+        && now.saturating_duration_since(progressed) >= VIDEO_STALL
 }
 
 fn wait_for_eos(
@@ -1523,10 +1671,9 @@ pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
             let _ = events.send(Event::Ready(encoders.clone()));
             let mut active: Option<Active> = None;
             loop {
-                let command = if active.is_some() {
-                    rx.recv_timeout(Duration::from_millis(100))
-                } else {
-                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                let command = match &active {
+                    Some(_) => rx.recv_timeout(Duration::from_millis(100)),
+                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
                 };
                 let event = match command {
                     Ok(Command::Start {
@@ -1556,38 +1703,46 @@ pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
                             Err(error) => Some(Event::Failed(format!("{error:#}"))),
                         }
                     }
-                    Ok(Command::Pause) if active.is_some() => {
-                        match active.as_mut().unwrap().pause() {
+                    Ok(Command::Pause) => match active.as_mut() {
+                        Some(recording) => match recording.pause() {
                             Ok(elapsed) => Some(Event::Paused(elapsed)),
-                            Err(error) => Some(Event::Failed(format!(
-                                "{}",
-                                active.take().unwrap().fail(error)
-                            ))),
-                        }
-                    }
-                    Ok(Command::Resume) if active.is_some() => {
-                        match active.as_mut().unwrap().resume() {
+                            Err(error) => {
+                                let recording = active
+                                    .take()
+                                    .expect("pause failed on the recording that is running");
+                                Some(Event::Failed(format!("{}", recording.fail(error))))
+                            }
+                        },
+                        None => None,
+                    },
+                    Ok(Command::Resume) => match active.as_mut() {
+                        Some(recording) => match recording.resume() {
                             Ok(elapsed) => Some(Event::Resumed(elapsed)),
-                            Err(error) => Some(Event::Failed(format!(
-                                "{}",
-                                active.take().unwrap().fail(error)
-                            ))),
+                            Err(error) => {
+                                let recording = active
+                                    .take()
+                                    .expect("resume failed on the recording that is running");
+                                Some(Event::Failed(format!("{}", recording.fail(error))))
+                            }
+                        },
+                        None => None,
+                    },
+                    Ok(Command::Stop) => match active.take() {
+                        Some(mut recording) => {
+                            if recording.video_stalled() {
+                                Some(recording.abort_stalled())
+                            } else {
+                                Some(match recording.finish(StreamEnd::Request) {
+                                    Ok(path) => Event::Finished(path),
+                                    Err(error) => Event::Failed(format!("{error:#}")),
+                                })
+                            }
                         }
-                    }
-                    Ok(Command::Stop) if active.is_some() => {
-                        let mut recording = active.take().unwrap();
-                        if recording.video_stalled() {
-                            Some(recording.abort_stalled())
-                        } else {
-                            Some(match recording.finish(false) {
-                                Ok(path) => Event::Finished(path),
-                                Err(error) => Event::Failed(format!("{error:#}")),
-                            })
-                        }
-                    }
+                        None => None,
+                    },
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         if let Some(recording) = active.take() {
-                            let _ = recording.finish(false);
+                            let _ = recording.finish(StreamEnd::Request);
                         }
                         return;
                     }
@@ -1596,48 +1751,56 @@ pub fn spawn(events: tokio::sync::mpsc::UnboundedSender<Event>) -> Controller {
                 if let Some(event) = event {
                     let _ = events.send(event);
                 }
-                if active
-                    .as_mut()
-                    .is_some_and(|recording| recording.video_stalled())
-                {
-                    let _ = events.send(active.take().unwrap().abort_stalled());
+                if let Some(recording) = active.take_if(|recording| recording.video_stalled()) {
+                    let _ = events.send(recording.abort_stalled());
                     continue;
                 }
-                if let Some(recording) = active.as_ref() {
-                    if let Some(error) = recording.audio_error() {
-                        let recording = active.take().unwrap();
-                        let _ = events.send(Event::Failed(format!(
-                            "{}",
-                            recording.fail(anyhow::anyhow!(error))
-                        )));
-                        continue;
-                    }
-                    let bus = recording.source.pipeline.bus().unwrap();
-                    if let Some(message) =
-                        bus.pop_filtered(&[gst::MessageType::Eos, gst::MessageType::Error])
-                    {
-                        let decision = if matches!(message.view(), gst::MessageView::Error(_)) {
-                            failure_for_branch(&message, &recording.branch.elements).map(Err)
-                        } else if concerns_active_branch(&message, &recording.branch.elements) {
-                            Some(Ok(()))
-                        } else {
-                            None
-                        };
-                        if let Some(decision) = decision {
-                            let recording = active.take().unwrap();
-                            let event = match decision {
-                                Err(error) => Event::Failed(format!(
-                                    "{}",
-                                    recording.fail(anyhow::anyhow!(error))
-                                )),
-                                Ok(()) => match recording.finish(true) {
-                                    Ok(path) => Event::Finished(path),
-                                    Err(error) => Event::Failed(format!("{error:#}")),
-                                },
-                            };
-                            let _ = events.send(event);
+                if let Some(error) = active.as_ref().and_then(Active::audio_error) {
+                    let recording = active
+                        .take()
+                        .expect("an audio error belongs to the recording that is running");
+                    let _ = events.send(Event::Failed(format!(
+                        "{}",
+                        recording.fail(anyhow::anyhow!(error))
+                    )));
+                    continue;
+                }
+                let decision = if let Some(recording) = active.as_ref() {
+                    let bus = recording
+                        .source
+                        .pipeline
+                        .bus()
+                        .expect("a started capture pipeline has a bus");
+                    bus.pop_filtered(&[gst::MessageType::Eos, gst::MessageType::Error])
+                        .and_then(|message| {
+                            if matches!(message.view(), gst::MessageView::Error(_)) {
+                                failure_for_branch(&message, &recording.branch.elements).map(Err)
+                            } else if concerns_active_branch(
+                                &message,
+                                &recording.branch.elements,
+                            ) {
+                                Some(Ok(()))
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                if let Some(decision) = decision {
+                    let recording = active
+                        .take()
+                        .expect("a bus message belongs to the recording that is running");
+                    let event = match decision {
+                        Err(error) => {
+                            Event::Failed(format!("{}", recording.fail(anyhow::anyhow!(error))))
                         }
-                    }
+                        Ok(()) => match recording.finish(StreamEnd::Reached) {
+                            Ok(path) => Event::Finished(path),
+                            Err(error) => Event::Failed(format!("{error:#}")),
+                        },
+                    };
+                    let _ = events.send(event);
                 }
             }
         })
@@ -1653,28 +1816,40 @@ mod tests {
     #[test]
     fn stall_watchdog_trips_only_when_frames_stop() {
         let start = Instant::now();
-        assert!(!frames_stalled(
-            true,
-            1,
-            1,
-            start,
-            start + Duration::from_secs(5)
-        ));
-        assert!(!frames_stalled(
-            false,
-            2,
-            1,
-            start,
-            start + Duration::from_secs(5)
-        ));
-        assert!(!frames_stalled(
-            false,
-            1,
-            1,
-            start,
-            start + Duration::from_secs(1)
-        ));
-        assert!(frames_stalled(false, 1, 1, start, start + VIDEO_STALL));
+        assert!(
+            !frames_stalled(
+                RecordingPace::Paused,
+                1,
+                1,
+                start,
+                start + Duration::from_secs(5)
+            ),
+            "a paused recording is not a stall"
+        );
+        assert!(
+            !frames_stalled(
+                RecordingPace::Running,
+                2,
+                1,
+                start,
+                start + Duration::from_secs(5)
+            ),
+            "new frames mean the encoder is still producing output"
+        );
+        assert!(
+            !frames_stalled(
+                RecordingPace::Running,
+                1,
+                1,
+                start,
+                start + Duration::from_secs(1)
+            ),
+            "one second is inside the stall window"
+        );
+        assert!(
+            frames_stalled(RecordingPace::Running, 1, 1, start, start + VIDEO_STALL),
+            "the stall window has elapsed without a new frame"
+        );
     }
 
     #[test]
@@ -1752,18 +1927,58 @@ mod tests {
     }
 
     #[test]
-    fn gpu_frames_stay_on_the_gpu_until_a_crop_needs_pixels() {
+    fn dma_frames_are_sampled_into_a_2d_texture_before_cuda_reads_them() {
         gst::init().unwrap();
         let nvidia = encoder::CANDIDATES[0];
-        let head = super::encoder_head(true, nvidia, 0, 0, 0, 0);
-        assert_eq!(head, "glupload ! ");
-        let cropped = super::encoder_head(true, nvidia, 8, 4, 2, 6);
-        assert!(cropped.starts_with("gldownload ! videoconvert"));
-        assert!(cropped.contains("videocrop left=8 top=4 right=2 bottom=6"));
-        assert!(!cropped.contains("glupload"));
-        let cpu = *encoder::CANDIDATES.last().unwrap();
-        assert_eq!(super::encoder_head(false, cpu, 0, 0, 0, 0), "");
-        assert!(super::encoder_head(false, cpu, 1, 0, 0, 0).starts_with("videocrop"));
+        let head = super::encoder_head(FrameMemory::Gpu, nvidia, 0, 0, 0, 0);
+        assert_eq!(
+            head,
+            "glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=BGRA,texture-target=2D ! "
+        );
+        assert!(
+            !head.contains("gldownload"),
+            "full frames stay in GL memory until CUDA imports the 2D texture, got {head}"
+        );
+        assert!(
+            !super::frame_is_blank(&[]),
+            "an empty buffer is not a captured frame"
+        );
+        assert!(
+            super::frame_is_blank(&[0, 0, 0, 255]),
+            "opaque black is the failed DMA-BUF import"
+        );
+        assert!(
+            !super::frame_is_blank(&[0, 0, 1, 255]),
+            "one colored pixel means the import has content"
+        );
+        let cropped = super::encoder_head(FrameMemory::Gpu, nvidia, 8, 4, 2, 6);
+        assert!(
+            cropped.starts_with(
+                "glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=BGRA,texture-target=2D ! gldownload ! videoconvert"
+            ),
+            "a crop has to sample and download before videocrop, got {cropped}"
+        );
+        assert!(
+            cropped.contains("videocrop left=8 top=4 right=2 bottom=6"),
+            "crop margins were dropped, got {cropped}"
+        );
+        assert!(
+            !cropped.contains("cudaupload"),
+            "the crop runs before CUDA sees the frame, got {cropped}"
+        );
+        let cpu = encoder::CANDIDATES
+            .last()
+            .copied()
+            .expect("the encoder list ends with the CPU fallback");
+        assert_eq!(
+            super::encoder_head(FrameMemory::System, cpu, 0, 0, 0, 0),
+            ""
+        );
+        let cpu_crop = super::encoder_head(FrameMemory::System, cpu, 1, 0, 0, 0);
+        assert!(
+            cpu_crop.starts_with("videocrop"),
+            "system-memory crops stay on videocrop, got {cpu_crop}"
+        );
         let caps = gst::Caps::from_str("video/x-raw(memory:DMABuf),format=RGBA").unwrap();
         assert!(super::gpu_memory(&caps));
         let plain = gst::Caps::from_str("video/x-raw,format=RGBA").unwrap();
@@ -1772,7 +1987,9 @@ mod tests {
             "queue max-size-buffers=3 max-size-bytes=0 max-size-time=0 leaky=downstream ! {head}{}",
             encoder::chain(nvidia)
         );
-        gst::parse::bin_from_description(&chain, true).expect("gpu record chain");
+        if gst::ElementFactory::find("cudaupload").is_some() {
+            super::ghost_bin(&chain).expect("gpu record chain parses");
+        }
     }
 
     #[test]
@@ -1825,7 +2042,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
-            gpu_frames: false,
+            frame_memory: FrameMemory::System,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -1855,7 +2072,7 @@ mod tests {
         active.resume().unwrap();
         std::thread::sleep(Duration::from_millis(700));
 
-        let path = active.finish(false).unwrap();
+        let path = active.finish(StreamEnd::Request).unwrap();
         let _ = std::fs::copy(&path, "/tmp/clippy-mp4-unit.mp4");
         let probe = std::process::Command::new("ffprobe")
             .args([
@@ -1931,7 +2148,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
-            gpu_frames: false,
+            frame_memory: FrameMemory::System,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -1956,7 +2173,7 @@ mod tests {
         std::thread::sleep(Duration::from_secs(3));
         active.resume().unwrap();
         std::thread::sleep(Duration::from_secs(2));
-        let path = active.finish(false).unwrap();
+        let path = active.finish(StreamEnd::Request).unwrap();
         let probe = std::process::Command::new("ffprobe")
             .args(["-v", "error", "-show_streams", "-of", "json"])
             .arg(&path)
@@ -2019,7 +2236,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
-            gpu_frames: false,
+            frame_memory: FrameMemory::System,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -2053,7 +2270,7 @@ mod tests {
         active.resume().unwrap();
         std::thread::sleep(Duration::from_millis(700));
 
-        let path = active.finish(false).unwrap();
+        let path = active.finish(StreamEnd::Request).unwrap();
         let probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",
@@ -2132,7 +2349,7 @@ mod tests {
             record_pad: OnceLock::new(),
             width: 320,
             height: 240,
-            gpu_frames: false,
+            frame_memory: FrameMemory::System,
             fd: Some(std::fs::File::open("/dev/null").unwrap().into()),
             capture: None,
         };
@@ -2154,7 +2371,7 @@ mod tests {
         .unwrap();
         assert!(!encoder.hardware);
         std::thread::sleep(Duration::from_secs(3));
-        let path = active.finish(false).unwrap();
+        let path = active.finish(StreamEnd::Request).unwrap();
         let probe = std::process::Command::new("ffprobe")
             .args([
                 "-v",

@@ -1,11 +1,13 @@
-use std::{fmt, os::fd::OwnedFd, path::PathBuf, sync::Arc};
+use std::fmt;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use ashpd::desktop::{
-    PersistMode, Session,
-    file_chooser::{FileFilter, SelectedFiles},
-    screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
-};
+use ashpd::desktop::PersistMode;
+use ashpd::desktop::Session;
+use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -16,6 +18,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Screen => "Full screen",
@@ -104,7 +107,7 @@ pub async fn select(mode: Mode) -> Result<Option<Arc<Capture>>> {
                 SelectSourcesOptions::default()
                     .set_sources(Some(source_type.into()))
                     .set_cursor_mode(cursor)
-                    .set_multiple(false)
+                    .set_multiple(false) // One display or window per recording.
                     .set_persist_mode(PersistMode::DoNot),
             )
             .await?
