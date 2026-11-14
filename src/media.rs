@@ -185,6 +185,13 @@ impl PadClock {
         self.prev_orig.store(orig, Ordering::Release);
     }
 
+    /// The value a span advance would produce, without committing it.
+    fn peek_span(&self, span: u64) -> u64 {
+        self.last_out
+            .load(Ordering::Acquire)
+            .saturating_add(span.clamp(1_000_000, 50_000_000))
+    }
+
     /// Advances by a concrete span (audio: samples carried by the buffer).
     fn advance_span(&self, span: u64) -> u64 {
         let next = self
@@ -414,7 +421,7 @@ impl Source {
                 audio_step: Option<u64>,
                 video_step: u64,
                 orig: Option<u64>,
-            ) -> u64 {
+            ) -> Option<u64> {
                 if let Some(step) = audio_step {
                     if clock.take_started() {
                         // Small fixed base: the audio pad's own segment starts
@@ -422,9 +429,22 @@ impl Source {
                         // track math. The anchor is only a readiness signal.
                         let base = 1_000_000_000u64;
                         clock.begin(base, orig.unwrap_or(1));
-                        base
+                        Some(base)
                     } else {
-                        clock.advance_span(step)
+                        // The multi-pad mixer emits a few percent more audio
+                        // than wall time; tracks that run ahead of the video
+                        // leave players on a frozen last frame. Surplus past a
+                        // tolerance is dropped WITHOUT advancing the clock, so
+                        // the next packet is judged from the same position.
+                        // Spans are compared because each pad keeps its own
+                        // base.
+                        let candidate = clock.peek_span(step);
+                        let audio_span = candidate.saturating_sub(1_000_000_000);
+                        let video_span = VIDEO_SPAN.load(Ordering::Acquire);
+                        if video_span != 0 && audio_span > video_span.saturating_add(250_000_000) {
+                            return None;
+                        }
+                        Some(clock.advance_span(step))
                     }
                 } else if clock.take_started() {
                     let first_orig = orig.unwrap_or(video_step);
@@ -434,20 +454,19 @@ impl Source {
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
-                        Ok(_) => {
-                            eprintln!("TRACE anchor seeded by video: {first_orig}");
-                            first_orig
-                        }
-                        Err(current) => {
-                            eprintln!("TRACE anchor already: {current}");
-                            current
-                        }
+                        Ok(_) => first_orig,
+                        Err(current) => current,
                     }
                     .max(video_step);
                     clock.begin(base, first_orig);
-                    base
+                    VIDEO_LAST.store(base, Ordering::Release);
+                    VIDEO_SPAN.store(video_step, Ordering::Release);
+                    Some(base)
                 } else {
-                    clock.advance_span(video_step)
+                    let next = clock.advance_span(video_step);
+                    VIDEO_LAST.store(next, Ordering::Release);
+                    VIDEO_SPAN.fetch_add(video_step, Ordering::AcqRel);
+                    Some(next)
                 }
             }
             pad.add_probe(
@@ -513,13 +532,15 @@ impl Source {
                                     VIDEO_ORIG_LAST.store(orig, Ordering::Release);
                                 }
                             }
-                            let nanos = stamp_buffer(
+                            let Some(nanos) = stamp_buffer(
                                 &clock,
                                 &anchor,
                                 audio_step,
                                 video_step,
                                 buffer.pts().map(|pts| pts.nseconds()),
-                            );
+                            ) else {
+                                return gst::PadProbeReturn::Handled;
+                            };
                             let stamp = gst::ClockTime::from_nseconds(nanos);
                             let buffer_ref = buffer.make_mut();
                             buffer_ref.set_pts(Some(stamp));
@@ -531,14 +552,30 @@ impl Source {
                             if is_audio && anchor.load(Ordering::Acquire) == 0 {
                                 return gst::PadProbeReturn::Handled;
                             }
+                            if let Some(step) = audio_step {
+                                // Drop the whole list when the audio clock
+                                // would run ahead: leaving entries unstamped
+                                // leaks raw source timestamps into the file.
+                                let candidate = clock.peek_span(step);
+                                let audio_span = candidate.saturating_sub(1_000_000_000);
+                                let video_span = VIDEO_SPAN.load(Ordering::Acquire);
+                                if video_span != 0
+                                    && audio_span > video_span.saturating_add(250_000_000)
+                                {
+                                    return gst::PadProbeReturn::Handled;
+                                }
+                            }
                             let list_ref = list.make_mut();
                             for index in 0..list_ref.len() {
                                 let orig = list_ref
                                     .get(index)
                                     .and_then(|buffer| buffer.pts())
                                     .map(|pts| pts.nseconds());
-                                let nanos =
-                                    stamp_buffer(&clock, &anchor, audio_step, video_step, orig);
+                                let Some(nanos) =
+                                    stamp_buffer(&clock, &anchor, audio_step, video_step, orig)
+                                else {
+                                    continue;
+                                };
                                 let stamp = gst::ClockTime::from_nseconds(nanos);
                                 if let Some(buffer) = list_ref.get_mut(index) {
                                     buffer.set_pts(Some(stamp));
@@ -1032,6 +1069,8 @@ static MIX_GATED: AtomicU64 = AtomicU64::new(0);
 static MUX_PUSH: AtomicU64 = AtomicU64::new(0);
 static MIX_PUSH: AtomicU64 = AtomicU64::new(0);
 static AUDIO_PUSH: AtomicU64 = AtomicU64::new(0);
+static VIDEO_LAST: AtomicU64 = AtomicU64::new(0);
+static VIDEO_SPAN: AtomicU64 = AtomicU64::new(0);
 static VIDEO_ORIG_FIRST: AtomicU64 = AtomicU64::new(0);
 static VIDEO_ORIG_LAST: AtomicU64 = AtomicU64::new(0);
 static AUDIO_ORIG_FIRST: AtomicU64 = AtomicU64::new(0);

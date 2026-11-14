@@ -50,7 +50,7 @@ pub const CANDIDATES: &[Encoder] = &[
         factory: "x264enc",
         label: "CPU - fast fallback",
         conversion: "videoconvert n-threads=2 ! video/x-raw,format=I420",
-        options: "speed-preset=ultrafast tune=zerolatency pass=qual quantizer=23 key-int-max=60 threads=2",
+        options: "speed-preset=ultrafast tune=zerolatency pass=qual quantizer=20 key-int-max=60 threads=2",
         hardware: false,
     },
 ];
