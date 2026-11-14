@@ -5,13 +5,14 @@
 //! Run: cargo test --test live_recording -- --ignored --nocapture
 //! Approve the capture dialog when it appears. ffmpeg must be installed.
 
-use std::{
-    path::PathBuf,
-    sync::mpsc::{self, Receiver},
-    time::Duration,
-};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
 
-use cosmic_applet_clippy_cord::{audio, geometry::Selection, media, portal};
+use cosmic_applet_clippy_cord::audio;
+use cosmic_applet_clippy_cord::geometry::Selection;
+use cosmic_applet_clippy_cord::media;
+use cosmic_applet_clippy_cord::portal;
 
 fn ffprobe(path: &std::path::Path) -> serde_json::Value {
     let output = std::process::Command::new("ffprobe")

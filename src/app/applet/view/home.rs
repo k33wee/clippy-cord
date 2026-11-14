@@ -36,7 +36,7 @@ pub(super) fn page(app: &Applet) -> Element<'_, Message> {
         content = content.push(text::caption(format!(
             "{} - {}",
             app.mode.label(),
-            audio_summary(app.audio_loading, app.selected_audio.len())
+            listed_audio(app)
         )));
     }
     content.into()
@@ -83,11 +83,7 @@ fn summary(app: &Applet) -> Element<'_, Message> {
             app.mode.label().to_string(),
             Message::ShowCapture,
         ))
-        .add(link_row(
-            "Audio",
-            audio_summary(app.audio_loading, app.selected_audio.len()),
-            Message::ShowAudio,
-        ))
+        .add(link_row("Audio", listed_audio(app), Message::ShowAudio))
         .add(
             widget::settings::item::builder("Save to")
                 .description(destination_label(app))
@@ -122,9 +118,9 @@ fn timer(app: &Applet) -> Element<'_, Message> {
             .map(|instant| instant.elapsed())
             .unwrap_or_default();
     let bytes: &'static [u8] = if matches!(app.phase, Phase::Paused | Phase::Pausing) {
-        include_bytes!("../../../resources/paused.svg")
+        include_bytes!("../../../../resources/paused.svg")
     } else {
-        include_bytes!("../../../resources/recording.svg")
+        include_bytes!("../../../../resources/recording.svg")
     };
     container(
         widget::Column::new()
@@ -178,6 +174,7 @@ fn destination_label(app: &Applet) -> String {
         .unwrap_or_else(|| "Videos folder, named automatically".into())
 }
 
+#[must_use]
 pub(crate) fn capture_hint(mode: Mode) -> &'static str {
     match mode {
         Mode::Screen => "Start asks for a display, then records it.",
@@ -186,15 +183,29 @@ pub(crate) fn capture_hint(mode: Mode) -> &'static str {
     }
 }
 
-pub(crate) fn audio_summary(loading: bool, selected: usize) -> String {
-    if loading {
-        "Checking audio devices...".into()
-    } else if selected == 0 {
-        "Silent".into()
-    } else if selected == 1 {
-        "1 audio source".into()
+/// Whether the audio device list has arrived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AudioDevices {
+    Loading,
+    Ready,
+}
+
+fn listed_audio(app: &Applet) -> String {
+    let devices = if app.audio_loading {
+        AudioDevices::Loading
     } else {
-        format!("{selected} audio sources")
+        AudioDevices::Ready
+    };
+    audio_summary(devices, app.selected_audio.len())
+}
+
+#[must_use]
+pub(crate) fn audio_summary(devices: AudioDevices, selected: usize) -> String {
+    match devices {
+        AudioDevices::Loading => "Checking audio devices...".into(),
+        AudioDevices::Ready if selected == 0 => "Silent".into(),
+        AudioDevices::Ready if selected == 1 => "1 audio source".into(),
+        AudioDevices::Ready => format!("{selected} audio sources"),
     }
 }
 
@@ -213,15 +224,18 @@ fn format_elapsed(seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_summary, capture_hint, format_elapsed};
+    use super::{AudioDevices, audio_summary, capture_hint, format_elapsed};
     use crate::portal::Mode;
 
     #[test]
     fn summaries_stay_short_and_the_clock_grows_an_hour_field() {
-        assert_eq!(audio_summary(true, 4), "Checking audio devices...");
-        assert_eq!(audio_summary(false, 0), "Silent");
-        assert_eq!(audio_summary(false, 1), "1 audio source");
-        assert_eq!(audio_summary(false, 2), "2 audio sources");
+        assert_eq!(
+            audio_summary(AudioDevices::Loading, 4),
+            "Checking audio devices..."
+        );
+        assert_eq!(audio_summary(AudioDevices::Ready, 0), "Silent");
+        assert_eq!(audio_summary(AudioDevices::Ready, 1), "1 audio source");
+        assert_eq!(audio_summary(AudioDevices::Ready, 2), "2 audio sources");
         assert!(capture_hint(Mode::Region).contains("draw"));
         assert_eq!(format_elapsed(65), "01:05");
         assert_eq!(format_elapsed(3661), "01:01:01");

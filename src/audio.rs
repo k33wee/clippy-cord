@@ -1,4 +1,6 @@
-use std::{collections::HashSet, process::Stdio, time::Duration};
+use std::collections::HashSet;
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;

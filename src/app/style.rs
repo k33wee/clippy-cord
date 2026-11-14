@@ -1,14 +1,9 @@
 //! Keep native COSMIC colors and focus states without pill-shaped controls.
-use std::borrow::Cow;
 
-use cosmic::{
-    iced::Length,
-    theme::Button,
-    widget::{
-        self,
-        button::{Catalog, Style},
-    },
-};
+use cosmic::iced::Length;
+use cosmic::theme::Button;
+use cosmic::widget;
+use cosmic::widget::button::{Catalog, Style};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -35,16 +30,16 @@ fn square(mut style: Style) -> Style {
 }
 
 fn control<'a, Message: Clone + 'static>(
-    label: impl Into<Cow<'a, str>>,
+    label: &'a str,
     kind: Kind,
 ) -> widget::button::Button<'a, Message> {
-    let label = label.into();
-    widget::button::custom(widget::text::body(label.clone()))
+    widget::button::custom(widget::text::body(label))
         .name(label)
         .padding([6, 12])
         .height(Length::Fixed(36.0))
         .class(Button::Custom {
             active: Box::new(move |focused, theme| {
+                // `selected` stays false. These buttons are actions, not toggles.
                 square(theme.active(focused, false, &kind.class()))
             }),
             hovered: Box::new(move |focused, theme| {
@@ -58,22 +53,20 @@ fn control<'a, Message: Clone + 'static>(
 }
 
 pub fn standard<'a, Message: Clone + 'static>(
-    label: impl Into<Cow<'a, str>>,
+    label: &'a str,
 ) -> widget::button::Button<'a, Message> {
     control(label, Kind::Standard)
 }
 pub fn suggested<'a, Message: Clone + 'static>(
-    label: impl Into<Cow<'a, str>>,
+    label: &'a str,
 ) -> widget::button::Button<'a, Message> {
     control(label, Kind::Suggested)
 }
 pub fn destructive<'a, Message: Clone + 'static>(
-    label: impl Into<Cow<'a, str>>,
+    label: &'a str,
 ) -> widget::button::Button<'a, Message> {
     control(label, Kind::Destructive)
 }
-pub fn text<'a, Message: Clone + 'static>(
-    label: impl Into<Cow<'a, str>>,
-) -> widget::button::Button<'a, Message> {
+pub fn text<'a, Message: Clone + 'static>(label: &'a str) -> widget::button::Button<'a, Message> {
     control(label, Kind::Text)
 }

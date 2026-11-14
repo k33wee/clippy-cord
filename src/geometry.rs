@@ -18,6 +18,7 @@ pub struct Crop {
 }
 
 impl Selection {
+    #[must_use]
     pub fn between(start: (f32, f32), end: (f32, f32)) -> Self {
         let (x1, y1) = (start.0.clamp(0.0, 1.0), start.1.clamp(0.0, 1.0));
         let (x2, y2) = (end.0.clamp(0.0, 1.0), end.1.clamp(0.0, 1.0));

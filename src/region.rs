@@ -1,9 +1,9 @@
-use cosmic::{
-    iced::{Color, Point, Rectangle, Size, mouse},
-    widget::canvas::{self, Action, Frame, Geometry, Stroke},
-};
+use cosmic::iced::mouse;
+use cosmic::iced::{Color, Point, Rectangle, Size};
+use cosmic::widget::canvas::{self, Action, Frame, Geometry, Stroke};
 
-use crate::{app::Message, geometry::Selection};
+use crate::app::Message;
+use crate::geometry::Selection;
 
 pub struct Picker {
     pub width: u32,
