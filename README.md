@@ -1,43 +1,97 @@
-# Clippy Cord
+# clippy-cord
 
-A focused screen recorder for the COSMIC desktop.
+![GitHub License](https://img.shields.io/github/license/k33wee/clippy-cord)
+![GitHub Repo stars](https://img.shields.io/github/stars/k33wee/clippy-cord)
 
-<img src="./resources/screenshot.png" alt="Clippy Cord ready to record, with capture, audio, and save choices" width="360">
+COSMIC panel applet for recording your screen, a window, or a region of it.
 
-## Use
+Pick what to capture, press **Start recording**, and get an MP4 in your Videos folder. Hardware encoding (NVENC, VAAPI, QSV) is used whenever the machine has one.
 
-Add **Clippy Cord** in **COSMIC Settings → Desktop → Panel → Applets**.
+<img src="./resources/screenshots/home.png" alt="Clippy Cord home page with capture mode, audio, destination, and the Start recording button" width="360">
 
-**Start recording** asks for a display or window, then starts. For a screen portion, draw the area on the still preview. **Capture** chooses full screen, a window, or a portion. **Audio** mixes any speakers and microphones, or stays silent. **Save to** keeps the file on this page. The gear is reserved for later options.
+## Usage
 
-Pause and stop stay available while a recording is running. Recordings are H.264 MP4 files, encoded on the GPU when the hardware encoder is available.
+Open **COSMIC Settings → Desktop → Panel → Applets** and add "Clippy Cord" to your panel.
+You might need to log out and back in to see the applet in the list of available applets.
 
-## Keyboard shortcut
+Click the panel icon to open the recorder. **Start recording** asks for a display or window (or a display, then a region to draw) and records it; the panel icon turns red while recording. Open the popup again to pause, resume, or stop and save. The panel icon is dimmed when idle and shows the recording state at a glance.
 
-In **COSMIC Settings → Keyboard → Custom Shortcuts**, add:
+## Guides
+
+<details>
+<summary>Features</summary>
+
+- Capture the full screen, one window, or a drawn region, through the freedesktop portal
+- Hardware-first encoding: NVENC, VAAPI, or QSV when available, with a fast CPU fallback (up to 30 fps)
+- Record any mix of speakers and microphones, or record silently
+- Save to a chosen file or let Clippy Cord name the recording in **Videos** with a timestamp (never overwriting)
+- Pause, resume, and stop from the popup; the elapsed time and encoder are shown while recording
+- A keyboard shortcut opens the recorder centered on the active window (see below)
+
+</details>
+
+<details>
+<summary>Set up a keyboard shortcut</summary>
+
+Go to **COSMIC Settings → Keyboard → Custom Shortcuts** and add:
 
 - **Name:** Clippy Cord
 - **Command:** `cosmic-applet-clippy-cord --toggle`
+- **Shortcut:** the keys you want
 
-The same controls open centered on the active screen. Press the shortcut again, Esc, or click outside to close.
+`--toggle` asks the running applet to open its card centered on the active screen. The card closes when it loses keyboard focus; **Esc** closes it too.
 
-## Install
+</details>
 
-Requires Rust 1.93+, COSMIC on Wayland, PipeWire, and GStreamer 1.22+.
+<details>
+<summary>Install with just</summary>
 
-```sh
-sudo apt install build-essential pkg-config just libxkbcommon-dev libwayland-dev \
-  libudev-dev libdbus-1-dev libfontconfig1-dev libfreetype6-dev \
-  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-  gstreamer1.0-pipewire gstreamer1.0-pulseaudio gstreamer1.0-plugins-base \
-  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-  gstreamer1.0-tools pulseaudio-utils
-just build
-sudo just install
+Requires Rust 1.93+ and the libcosmic build dependencies:
+
+```bash
+sudo apt install build-essential cargo cmake just pkgconf libxkbcommon-dev libwayland-dev \
+  libgl1-mesa-dev libssl-dev libexpat1-dev libfontconfig-dev libfreetype-dev
 ```
 
-`just run` opens the same controls in a window. `just check` formats, lints, and tests.
+```bash
+# format check, clippy, and tests
+just check
 
-## License
+# build the release binary
+just build
 
-GPL-3.0-or-later.
+# install system-wide under /usr (log out and in, or restart the panel, to see it)
+sudo just install
+sudo just uninstall
+```
+
+</details>
+
+<details>
+<summary>Run the tests</summary>
+
+```bash
+# unit tests
+just test
+
+# a live recording through the portal (needs a Wayland session)
+cargo test --test live_recording -- --ignored
+```
+
+For development, `just run` opens the popup as a regular window (`--standalone`).
+
+</details>
+
+<details>
+<summary>Technical notes</summary>
+
+- App ID: `io.github.k33wee.clippy-cord`
+- Capture goes through the XDG desktop portal (PipeWire); frames stay on the GPU for hardware encoders
+- The recorder runs in a background thread and talks to the applet over a channel; closing the popup never stops a recording
+- Built on [libcosmic](https://github.com/pop-os/libcosmic)
+
+</details>
+
+## Attribution
+
+- "COSMIC" is a desktop environment by System76.
