@@ -704,7 +704,12 @@ fn encoder_head(
     if full_frame && encoder.conversion.starts_with("cudaupload") {
         return SAMPLED_TEXTURE.to_string();
     }
-    let downloaded = format!("{SAMPLED_TEXTURE}gldownload ! videoconvert n-threads=1 ! ");
+    // The plain `video/x-raw` keeps the download in system memory: without it
+    // videoconvert passes the GL texture through to an encoder that accepts
+    // GLMemory (cudaupload), and videocrop then refuses the non-raw caps
+    // ("Downstream doesn't support crop for non-raw caps").
+    let downloaded =
+        format!("{SAMPLED_TEXTURE}gldownload ! video/x-raw ! videoconvert n-threads=1 ! ");
     if full_frame {
         downloaded
     } else {
@@ -1331,6 +1336,15 @@ fn add_audio(
             elements: Vec::new(),
             microphones: Vec::new(),
         });
+    }
+    // A failed attempt's sources are removed on the teardown thread, which
+    // can still be waiting on a wedged encoder when the next attempt gets
+    // here. A same-named element left in the bin makes that add fail.
+    for index in 0..devices.len() {
+        let name = format!("audio_{index}");
+        while let Some(stale) = pipeline.by_name_recurse_up(&name) {
+            let _ = pipeline.remove(&stale);
+        }
     }
     let sources: Vec<_> = devices
         .iter()
@@ -3488,9 +3502,9 @@ mod tests {
         let cropped = super::encoder_head(FrameMemory::Gpu, nvidia, 8, 4, 2, 6);
         assert!(
             cropped.starts_with(
-                "glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=BGRA,texture-target=2D ! gldownload ! videoconvert"
+                "glupload ! glcolorconvert ! video/x-raw(memory:GLMemory),format=BGRA,texture-target=2D ! gldownload ! video/x-raw ! videoconvert"
             ),
-            "a crop has to sample and download before videocrop, got {cropped}"
+            "a crop has to sample and download to system memory before videocrop, got {cropped}"
         );
         assert!(
             cropped.contains("videocrop left=8 top=4 right=2 bottom=6"),
