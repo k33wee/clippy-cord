@@ -65,7 +65,8 @@ async fn live_direct_pause_script() {
     let capture = portal::select(portal::Mode::Screen)
         .await
         .unwrap()
-        .expect("portal approved");
+        .expect("portal approved")
+        .capture;
     let (source, snapshot) = tokio::task::spawn_blocking(move || media::open(capture))
         .await
         .unwrap()
@@ -102,6 +103,9 @@ async fn live_direct_pause_script() {
                     media::Event::Started { .. } => "started",
                     media::Event::Paused(_) => "paused",
                     media::Event::Resumed(_) => "resumed",
+                    media::Event::MicMuted(true) => "mic muted",
+                    media::Event::MicMuted(false) => "mic live",
+                    media::Event::Abandoned => "abandoned",
                     media::Event::Finished(_) => "finished",
                     media::Event::Failed(error) => panic!("backend failed: {error}"),
                 };
@@ -123,6 +127,8 @@ async fn live_direct_pause_script() {
                 .pixels(snapshot.width, snapshot.height)
                 .unwrap(),
             sample_rate: 48000,
+            quality: Default::default(),
+            hold: false,
         })
         .unwrap();
     expect_event(&names_rx, Duration::from_secs(30), "started");
@@ -165,7 +171,8 @@ async fn live_mic_recording_lands_on_the_video_timeline() {
     let capture = portal::select(portal::Mode::Screen)
         .await
         .unwrap()
-        .expect("portal approved");
+        .expect("portal approved")
+        .capture;
     let (source, snapshot) = tokio::task::spawn_blocking(move || media::open(capture))
         .await
         .unwrap()
@@ -202,6 +209,9 @@ async fn live_mic_recording_lands_on_the_video_timeline() {
                     media::Event::Started { .. } => "started",
                     media::Event::Paused(_) => "paused",
                     media::Event::Resumed(_) => "resumed",
+                    media::Event::MicMuted(true) => "mic muted",
+                    media::Event::MicMuted(false) => "mic live",
+                    media::Event::Abandoned => "abandoned",
                     media::Event::Finished(_) => "finished",
                     media::Event::Failed(error) => panic!("backend failed: {error}"),
                 };
@@ -223,6 +233,8 @@ async fn live_mic_recording_lands_on_the_video_timeline() {
                 .pixels(snapshot.width, snapshot.height)
                 .unwrap(),
             sample_rate: 48000,
+            quality: Default::default(),
+            hold: false,
         })
         .unwrap();
     expect_event(&names_rx, Duration::from_secs(30), "started");
@@ -255,7 +267,8 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
     let capture = portal::select(portal::Mode::Screen)
         .await
         .unwrap()
-        .expect("portal approved");
+        .expect("portal approved")
+        .capture;
     let (source, snapshot) = tokio::task::spawn_blocking(move || media::open(capture))
         .await
         .unwrap()
@@ -268,7 +281,10 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
     );
 
     let sources = audio::discover().await.unwrap();
-    assert!(!sources.is_empty(), "no audio devices visible to pactl");
+    assert!(
+        !sources.is_empty(),
+        "no audio devices visible to the device monitor"
+    );
     // One real output monitor if present: silence still exercises the mix path.
     let selected: Vec<String> = sources
         .iter()
@@ -297,6 +313,9 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
                     media::Event::Started { .. } => "started",
                     media::Event::Paused(_) => "paused",
                     media::Event::Resumed(_) => "resumed",
+                    media::Event::MicMuted(true) => "mic muted",
+                    media::Event::MicMuted(false) => "mic live",
+                    media::Event::Abandoned => "abandoned",
                     media::Event::Finished(_) => "finished",
                     media::Event::Failed(error) => {
                         eprintln!("EVENT failed: {error}");
@@ -322,6 +341,8 @@ async fn live_portal_recording_with_pause_and_mixed_audio() {
             .pixels(snapshot.width, snapshot.height)
             .unwrap(),
         sample_rate: 48000,
+        quality: Default::default(),
+        hold: false,
     };
     controller.send(request).unwrap();
     expect_event(&names_rx, Duration::from_secs(30), "started");

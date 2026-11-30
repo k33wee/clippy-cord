@@ -1,40 +1,99 @@
-use cosmic_applet_clippy_cord::app::Applet;
+use std::process::ExitCode;
 
-fn main() -> cosmic::iced::Result {
-    let mut standalone = std::env::var_os("COSMIC_PANEL_NAME").is_none();
-    for argument in std::env::args().skip(1) {
-        match argument.as_str() {
-            "--toggle" | "-t" => {
-                if let Err(error) = cosmic_applet_clippy_cord::ipc::send_toggle() {
-                    eprintln!("Failed to toggle Clippy Cord: {error}");
-                    std::process::exit(1);
+use cosmic_applet_clippy_cord::app::Applet;
+use cosmic_applet_clippy_cord::cli::{self, Command};
+
+/// A command-line mode succeeded.
+const SUCCESS: u8 = 0;
+/// A command-line mode could not do what was asked.
+const FAILURE: u8 = 1;
+/// The command line does not make sense.
+const USAGE: u8 = 2;
+
+fn main() -> ExitCode {
+    // Scripting modes come first; with none of them, the applet runs.
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(None) => return applet(),
+        Ok(Some(command)) => command,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::from(USAGE);
+        }
+    };
+    ExitCode::from(run(command))
+}
+
+/// A command-line mode. Returns the process's exit code.
+fn run(command: Command) -> u8 {
+    match command {
+        Command::Help => {
+            println!("{}", cli::USAGE);
+            SUCCESS
+        }
+        Command::Check => {
+            // The report is the output; the encoder probes explain themselves on stderr.
+            print!("{}", cli::check());
+            SUCCESS
+        }
+        Command::Stop => match cli::stop() {
+            Ok(true) => {
+                eprintln!("Recording stopped and saved.");
+                SUCCESS
+            }
+            Ok(false) => {
+                eprintln!("Clippy Cord is not recording anything.");
+                FAILURE
+            }
+            Err(error) => {
+                eprintln!("Cannot reach the running Clippy Cord: {error:#}");
+                FAILURE
+            }
+        },
+        Command::Record(recording) => {
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("Cannot start: {error}");
+                    return FAILURE;
                 }
-                return Ok(());
-            }
-            "--standalone" => standalone = true,
-            "--help" | "-h" => {
-                println!(
-                    "Clippy Cord - focused screen recording for COSMIC\n\n\
-                     Usage: cosmic-applet-clippy-cord [--standalone]\n\
-                            cosmic-applet-clippy-cord --toggle\n\n\
-                     Add Clippy Cord in COSMIC Settings -> Desktop -> Panel -> Applets.\n\
-                     Without a panel host, a regular recording window opens instead.\n\n\
-                     Keyboard shortcut:\n\
-                       COSMIC Settings -> Keyboard -> Custom Shortcuts\n\
-                       Name:     Clippy Cord\n\
-                       Command:  cosmic-applet-clippy-cord --toggle\n\
-                       Shortcut: the keys you want\n\n\
-                     --toggle asks the running applet to open centered on the active screen."
-                );
-                return Ok(());
-            }
-            _ => {
-                eprintln!("Unknown option: {argument}. Use --help for usage.");
-                std::process::exit(2);
+            };
+            match runtime.block_on(cli::record(&recording)) {
+                Ok(path) => {
+                    // The last line of output is the file, for scripts.
+                    println!("{}", path.display());
+                    SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    FAILURE
+                }
             }
         }
     }
-    if standalone {
+}
+
+/// The panel applet, or the standalone window.
+fn applet() -> ExitCode {
+    let mut standalone = std::env::var_os("COSMIC_PANEL_NAME").is_none();
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            // `--toggle` is a short-lived process: it asks and exits.
+            "--toggle" | "-t" => {
+                if let Err(error) = cosmic_applet_clippy_cord::ipc::send_toggle() {
+                    eprintln!("Failed to toggle Clippy Cord: {error}");
+                    return ExitCode::from(FAILURE);
+                }
+                return ExitCode::from(SUCCESS);
+            }
+            "--standalone" => standalone = true,
+            // Everything else was settled by the command-line parsing.
+            _ => {}
+        }
+    }
+    let run = if standalone {
         cosmic::app::run::<Applet>(
             cosmic::app::Settings::default()
                 .size(cosmic::iced::Size::new(480.0, 760.0))
@@ -43,5 +102,10 @@ fn main() -> cosmic::iced::Result {
         )
     } else {
         cosmic::applet::run::<Applet>(false)
+    };
+    if let Err(error) = run {
+        eprintln!("Clippy Cord stopped: {error}");
+        return ExitCode::from(FAILURE);
     }
+    ExitCode::from(SUCCESS)
 }

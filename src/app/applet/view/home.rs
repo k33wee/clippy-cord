@@ -6,6 +6,8 @@ use super::super::{Applet, Message, Phase};
 use super::error_notice;
 use crate::app::style as controls;
 use crate::portal::Mode;
+use crate::quality::Quality;
+use crate::settings;
 
 pub(super) fn page(app: &Applet) -> Element<'_, Message> {
     let mut content = widget::Column::new().spacing(16).width(Length::Fill);
@@ -28,6 +30,30 @@ pub(super) fn page(app: &Applet) -> Element<'_, Message> {
         content = content
             .push(text::heading(app.phase.label()))
             .push(text::body("Starting the encoder..."));
+    } else if app.phase == Phase::Countdown {
+        let seconds = app
+            .countdown_ends
+            .map(|end| countdown_remaining(end, std::time::Instant::now()))
+            .unwrap_or_default();
+        content = content
+            .push(text::heading("Get ready"))
+            .push(
+                container(
+                    text::body(if seconds == 0 {
+                        "".to_owned()
+                    } else {
+                        seconds.to_string()
+                    })
+                    .size(72),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(8)
+                .class(cosmic::theme::Container::Card),
+            )
+            .push(text::caption(
+                "Recording starts when the countdown ends. Esc cancels.",
+            ));
     } else {
         content = content.push(timer(app));
         if let Some(path) = &app.destination {
@@ -63,11 +89,22 @@ pub(super) fn actions(app: &Applet) -> Element<'_, Message> {
                 })
                 .width(Length::Fill),
             )
+            // A phone call, someone at the door: the microphone goes off
+            // while the screen keeps recording.
+            .push_maybe(app.has_microphone().then(|| {
+                controls::standard(mic_button_label(app.mic_muted))
+                    .on_press_maybe((app.phase == Phase::Recording).then_some(Message::ToggleMic))
+                    .width(Length::Fill)
+            }))
             .push(
                 controls::destructive("Stop & save")
                     .on_press(Message::Stop)
                     .width(Length::Fill),
             )
+            .into(),
+        Phase::Countdown => controls::standard("Cancel")
+            .on_press(Message::CancelCountdown)
+            .width(Length::Fill)
             .into(),
         _ => controls::standard(app.phase.label())
             .width(Length::Fill)
@@ -84,6 +121,16 @@ fn summary(app: &Applet) -> Element<'_, Message> {
             Message::ShowCapture,
         ))
         .add(link_row("Audio", listed_audio(app), Message::ShowAudio))
+        .add(link_row(
+            "Countdown",
+            countdown_label(settings::countdown_applies(app.countdown, app.mode)).to_owned(),
+            Message::ShowSettings,
+        ))
+        .add(link_row(
+            "Quality",
+            app.quality.summary(),
+            Message::ShowSettings,
+        ))
         .add(
             widget::settings::item::builder("Save to")
                 .description(destination_label(app))
@@ -137,7 +184,8 @@ fn timer(app: &Applet) -> Element<'_, Message> {
                 app.encoder
                     .map(|encoder| encoder.label)
                     .unwrap_or("Preparing capture and encoder..."),
-            )),
+            ))
+            .push_maybe(app.mic_muted.then(|| text::caption("Microphone muted"))),
     )
     .padding(16)
     .width(Length::Fill)
@@ -157,21 +205,67 @@ fn start_label(app: &Applet) -> &'static str {
 
 fn encoder_line(app: &Applet) -> String {
     if let Some(encoder) = app.encoders.first() {
-        if encoder.hardware {
-            format!("{} - up to 30 fps", encoder.label)
-        } else {
-            "Fast CPU encoding - up to 30 fps. No usable hardware encoder was found.".into()
-        }
+        encoder_summary(app.quality, encoder.hardware, encoder.label)
     } else {
         "Hardware encoding is used whenever available.".into()
     }
 }
 
+/// The encoder line on the home page: which encoder, and its frame rate.
+#[must_use]
+fn encoder_summary(quality: Quality, hardware: bool, label: &str) -> String {
+    let fps = quality.frame_rate.fps();
+    if hardware {
+        format!("{label} - up to {fps} fps")
+    } else {
+        // Software encoders are capped at 720p (see quality::SOFTWARE_LIMIT).
+        format!(
+            "Fast CPU encoding at up to 720p - up to {fps} fps. No usable hardware encoder was found."
+        )
+    }
+}
+
+/// Where this recording goes: the file chosen for it, else the folder
+/// automatic names are given in.
+#[must_use]
+pub(crate) fn destination_description(
+    destination: Option<&std::path::Path>,
+    folder: Option<&std::path::Path>,
+) -> String {
+    if let Some(path) = destination {
+        return path.display().to_string();
+    }
+    match folder {
+        Some(folder) => format!("{}, named automatically", folder.display()),
+        None => "Videos folder, named automatically".into(),
+    }
+}
+
 fn destination_label(app: &Applet) -> String {
-    app.destination
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "Videos folder, named automatically".into())
+    destination_description(app.destination.as_deref(), app.folder.as_deref())
+}
+
+/// The summary row's value for the countdown.
+#[must_use]
+pub(crate) fn countdown_label(applies: bool) -> &'static str {
+    if applies { "3 seconds" } else { "Off" }
+}
+
+/// The whole seconds left in a countdown, never less than one until it is
+/// over: "1" is shown for the whole last second.
+#[must_use]
+pub(crate) fn countdown_remaining(ends: std::time::Instant, now: std::time::Instant) -> u64 {
+    let left = ends.saturating_duration_since(now);
+    match left.as_millis() {
+        0 => 0,
+        millis => u64::try_from(millis.div_ceil(1000)).unwrap_or(u64::MAX),
+    }
+}
+
+/// The footer's microphone button names what pressing it will do.
+#[must_use]
+pub(crate) fn mic_button_label(muted: bool) -> &'static str {
+    if muted { "Unmute mic" } else { "Mute mic" }
 }
 
 #[must_use]
@@ -224,8 +318,96 @@ fn format_elapsed(seconds: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioDevices, audio_summary, capture_hint, format_elapsed};
+    use super::{
+        AudioDevices, audio_summary, capture_hint, countdown_label, countdown_remaining,
+        destination_description, encoder_summary, format_elapsed, mic_button_label,
+    };
     use crate::portal::Mode;
+    use crate::quality::{FrameRate, Quality};
+    use crate::settings::countdown_applies;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_countdown_row_says_whether_one_will_run() {
+        assert_eq!(
+            countdown_label(countdown_applies(true, Mode::Screen)),
+            "3 seconds"
+        );
+        assert_eq!(
+            countdown_label(countdown_applies(true, Mode::Region)),
+            "3 seconds"
+        );
+        assert_eq!(
+            countdown_label(countdown_applies(true, Mode::Window)),
+            "Off"
+        );
+        assert_eq!(
+            countdown_label(countdown_applies(false, Mode::Screen)),
+            "Off"
+        );
+    }
+
+    #[test]
+    fn the_countdown_shows_three_whole_seconds_then_nothing() {
+        let now = Instant::now();
+        assert_eq!(countdown_remaining(now + Duration::from_secs(3), now), 3);
+        assert_eq!(
+            countdown_remaining(now + Duration::from_millis(2400), now),
+            3,
+            "2.4 s left is still \"3\""
+        );
+        assert_eq!(countdown_remaining(now + Duration::from_secs(2), now), 2);
+        assert_eq!(
+            countdown_remaining(now + Duration::from_millis(1001), now),
+            2
+        );
+        assert_eq!(countdown_remaining(now + Duration::from_millis(1), now), 1);
+        assert_eq!(countdown_remaining(now, now), 0, "the countdown is over");
+        assert_eq!(countdown_remaining(now - Duration::from_secs(1), now), 0);
+    }
+
+    #[test]
+    fn the_mic_button_offers_the_opposite_of_the_current_state() {
+        assert_eq!(mic_button_label(false), "Mute mic");
+        assert_eq!(mic_button_label(true), "Unmute mic");
+    }
+
+    #[test]
+    fn the_save_to_row_names_the_file_then_the_folder_then_videos() {
+        let folder = std::path::Path::new("/home/me/Videos");
+        assert_eq!(
+            destination_description(None, None),
+            "Videos folder, named automatically"
+        );
+        assert_eq!(
+            destination_description(None, Some(folder)),
+            "/home/me/Videos, named automatically"
+        );
+        // A file chosen for this one recording wins over the default folder.
+        assert_eq!(
+            destination_description(Some(std::path::Path::new("/tmp/take.mp4")), Some(folder)),
+            "/tmp/take.mp4"
+        );
+    }
+
+    #[test]
+    fn encoder_line_names_the_frame_rate_and_the_software_ceiling() {
+        let mut quality = Quality::default();
+        assert_eq!(
+            encoder_summary(quality, true, "NVIDIA NVENC"),
+            "NVIDIA NVENC - up to 30 fps"
+        );
+        quality.frame_rate = FrameRate::Fps60;
+        assert_eq!(
+            encoder_summary(quality, true, "VA-API"),
+            "VA-API - up to 60 fps"
+        );
+        let software = encoder_summary(quality, false, "CPU - x264");
+        assert!(
+            software.contains("720p") && software.contains("60 fps"),
+            "{software}"
+        );
+    }
 
     #[test]
     fn summaries_stay_short_and_the_clock_grows_an_hour_field() {

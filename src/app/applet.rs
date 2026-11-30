@@ -24,6 +24,10 @@ use crate::geometry::Selection;
 use crate::media;
 use crate::portal;
 use crate::portal::Mode;
+use crate::quality::QualityProfile as Profile;
+use crate::quality::{FrameRate, Quality, Resolution};
+use crate::settings::{self, Settings};
+use crate::tray;
 
 type Task = cosmic::app::Task<Message>;
 
@@ -37,6 +41,8 @@ enum Phase {
     Paused,
     Resuming,
     Stopping,
+    /// The encoder is starting behind a countdown; nothing is written yet.
+    Countdown,
 }
 
 impl Phase {
@@ -49,6 +55,7 @@ impl Phase {
             Self::Paused => "Recording paused",
             Self::Resuming => "Resuming...",
             Self::Stopping => "Finishing your recording...",
+            Self::Countdown => "Get ready",
         }
     }
 }
@@ -69,24 +76,49 @@ pub enum Message {
     Close(window::Id),
     Surface(cosmic::surface::Action<Message>),
     Mode(Mode),
+    QualityProfile(Profile),
+    QualityFrameRate(FrameRate),
+    QualityResolution(Resolution),
     TargetReady(Result<Option<(Arc<media::Source>, media::Snapshot)>, String>),
     RegionSelected(Selection),
     ConfirmRegion,
     CancelRegion,
+    ForgetTarget,
     ChooseFile,
+    ChooseFolder,
+    FolderChosen(Result<Option<PathBuf>, String>),
+    ResetFolder,
+    Saved,
     FileChosen(Result<Option<PathBuf>, String>),
     RefreshAudio,
     AudioLoaded(Result<Vec<audio::Source>, String>),
-    AudioToggled { name: String, enabled: bool },
+    AudioToggled {
+        name: String,
+        enabled: bool,
+    },
     Controller(media::Controller),
     Backend(media::Event),
     Start,
     Pause,
     Resume,
     Stop,
+    ToggleCountdown(bool),
+    ToggleMic,
+    /// The countdown is over and the surfaces have had time to close.
+    CountdownElapsed,
+    /// The popup has finished closing: start the encoder now.
+    BeginNow(StartRequest),
+    CountdownTick,
+    /// Something was asked of the status-area indicator.
+    Tray(tray::Action),
+    TrayOpen,
+    CancelCountdown,
     Tick,
     DismissError,
     ToggleViaIpc,
+    /// `--stop`: stop the recording, without opening anything. The reply says
+    /// whether there was one.
+    StopViaIpc(Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>),
     ShortcutFocused(window::Id),
     ShortcutUnfocused(window::Id),
     ShortcutSized(window::Id, iced::Size),
@@ -100,6 +132,24 @@ pub enum Message {
     OpenLink(&'static str),
     LinkOpened,
 }
+
+/// Everything the recorder needs to start one recording.
+#[derive(Clone, Debug)]
+pub struct StartRequest {
+    source: Arc<media::Source>,
+    destination: PathBuf,
+    audio: Vec<String>,
+    crop: Crop,
+    sample_rate: u32,
+    quality: Quality,
+}
+
+/// How long the countdown runs.
+const COUNTDOWN: Duration = Duration::from_secs(3);
+/// How long a closing popup's dismissal animation takes. The encoder is
+/// attached only after it, so the app's own closing surface is never in the
+/// first frames.
+const DISMISSAL: Duration = Duration::from_millis(350);
 
 pub struct Applet {
     core: cosmic::Core,
@@ -116,13 +166,29 @@ pub struct Applet {
     /// cannot reopen the race against `--toggle`.
     shortcut_epoch: u64,
     picker: Option<window::Id>,
+    /// The click-through border around a recorded region, while one is
+    /// being recorded.
+    border: Option<window::Id>,
+    /// The recorded region, in stream pixels, and the stream's size.
+    border_frame: Option<view::FrameSize>,
+    /// The output's size in logical pixels, once the compositor has
+    /// configured the border surface.
+    border_surface: Option<iced::Size>,
     mode: Mode,
+    quality: Quality,
+    /// Whether a countdown runs before a screen recording starts.
+    countdown: bool,
+    /// Whether the last screen or window choice is remembered, so Start
+    /// will not ask again.
+    remembered_target: bool,
     source: Option<Arc<media::Source>>,
     snapshot: Option<media::Snapshot>,
     image: Option<iced::widget::image::Handle>,
     selection: Option<Selection>,
     crop: Option<Crop>,
     destination: Option<PathBuf>,
+    /// Where recordings with an automatic name are saved; `None` is Videos.
+    folder: Option<PathBuf>,
     sources: Vec<audio::Source>,
     selected_audio: HashSet<String>,
     audio_loading: bool,
@@ -131,6 +197,19 @@ pub struct Applet {
     controller: Option<media::Controller>,
     encoders: Vec<Encoder>,
     encoder: Option<Encoder>,
+    /// The status-area indicator, while a recording runs.
+    tray: Option<tray::Handle>,
+    /// Whether the recording's microphones are muted right now.
+    mic_muted: bool,
+    /// The end of a running countdown.
+    countdown_ends: Option<Instant>,
+    /// The countdown is over but the encoder was not ready yet: release the
+    /// recording as soon as it is.
+    release_when_started: bool,
+    /// The encoder has started (it may still be held for a countdown).
+    encoder_started: bool,
+    /// The popup or shortcut card was closed to keep it out of the recording.
+    closed_for_start: bool,
     phase: Phase,
     elapsed: Duration,
     resumed: Option<Instant>,
@@ -173,13 +252,20 @@ impl Application for Applet {
             shortcut_focused_at: None,
             shortcut_epoch: 0,
             picker: None,
+            border: None,
+            border_frame: None,
+            border_surface: None,
             mode: Mode::Screen,
+            quality: Quality::default(),
+            countdown: true,
+            remembered_target: false,
             source: None,
             snapshot: None,
             image: None,
             selection: None,
             crop: None,
             destination: None,
+            folder: None,
             sources: Vec::new(),
             selected_audio: HashSet::new(),
             audio_loading: true,
@@ -188,6 +274,12 @@ impl Application for Applet {
             controller: None,
             encoders: Vec::new(),
             encoder: None,
+            mic_muted: false,
+            tray: None,
+            countdown_ends: None,
+            release_when_started: false,
+            encoder_started: false,
+            closed_for_start: false,
             phase: Phase::Idle,
             elapsed: Duration::ZERO,
             resumed: None,
@@ -197,6 +289,15 @@ impl Application for Applet {
             page: Page::Home,
             pending_start: false,
         };
+        // Settings survive a restart. The audio selection is only names until
+        // the device list arrives and prunes the ones that are gone.
+        let saved = settings::load();
+        app.mode = saved.mode;
+        app.remembered_target = portal::has_token(settings::config_root().as_deref(), app.mode);
+        app.quality = saved.quality;
+        app.countdown = saved.countdown;
+        app.selected_audio = saved.audio.into_iter().collect();
+        app.folder = saved.folder;
         let main = app.core.main_window_id().unwrap_or(window::Id::RESERVED);
         let title = app.set_window_title("Clippy Cord".into(), main);
         (
@@ -236,7 +337,25 @@ impl Application for Applet {
         if self.resumed.is_some() {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         }
-        if self.picker.is_some() {
+        if self.countdown_ends.is_some() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(100)).map(|_| Message::CountdownTick),
+            );
+        }
+        // Served for exactly as long as there is a handle: dropping it ends
+        // the subscription, and with it the indicator.
+        if let Some(tray) = &self.tray {
+            subscriptions.push(tray::subscription(tray.clone()).map(Message::Tray));
+        }
+        if self.countdown_ends.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::CancelCountdown),
+                _ => None,
+            }));
+        } else if self.picker.is_some() {
             subscriptions.push(iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -290,6 +409,25 @@ impl Application for Applet {
                 }
                 return self.open_shortcut();
             }
+            Message::StopViaIpc(reply) => {
+                let running = matches!(
+                    self.phase,
+                    Phase::Recording | Phase::Pausing | Phase::Paused | Phase::Resuming
+                );
+                let counting = self.countdown_ends.is_some();
+                if running {
+                    // Stops and saves, without opening anything.
+                    let _ = self.send(media::Command::Stop, Phase::Stopping);
+                } else if counting {
+                    // A countdown is a recording about to happen.
+                    let _ = self.update(Message::CancelCountdown);
+                }
+                if let Ok(mut reply) = reply.lock()
+                    && let Some(reply) = reply.take()
+                {
+                    let _ = reply.send(running || counting);
+                }
+            }
             Message::DismissShortcut => return self.close_shortcut(),
             Message::ShortcutFocused(id) if self.shortcut == Some(id) => {
                 self.shortcut_focused_at.get_or_insert_with(Instant::now);
@@ -311,6 +449,15 @@ impl Application for Applet {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     Message::ShortcutUnfocusSettled(epoch)
                 });
+            }
+            Message::ShortcutSized(id, size) if self.border == Some(id) => {
+                self.border_surface = Some(size);
+                // Click-through: an empty input region leaves the whole
+                // surface to the desktop underneath.
+                return iced::platform_specific::shell::commands::layer_surface::set_input_zone(
+                    id,
+                    Some(Vec::new()),
+                );
             }
             Message::ShortcutSized(id, size) if self.shortcut == Some(id) => {
                 return iced::platform_specific::shell::commands::layer_surface::set_input_zone(
@@ -346,12 +493,61 @@ impl Application for Applet {
                 self.pending_start = false;
                 self.mode = mode;
                 self.saved = None;
+                self.remembered_target =
+                    portal::has_token(settings::config_root().as_deref(), mode);
+                return self.persist();
             }
+            Message::ToggleCountdown(on) if self.editable() => {
+                self.countdown = on;
+                return self.persist();
+            }
+            Message::QualityProfile(profile) if self.editable() => {
+                self.quality.profile = profile;
+                return self.persist();
+            }
+            Message::QualityFrameRate(frame_rate) if self.editable() => {
+                self.quality.frame_rate = frame_rate;
+                return self.persist();
+            }
+            Message::QualityResolution(resolution) if self.editable() => {
+                // The crop is in captured pixels, so it survives a change of
+                // the encoded size.
+                self.quality.resolution = resolution;
+                return self.persist();
+            }
+            Message::ChooseFolder if self.editable() => {
+                self.choosing = true;
+                self.error = None;
+                return self.suspend_shortcut().chain(cosmic::task::future(async {
+                    Message::FolderChosen(
+                        portal::choose_folder()
+                            .await
+                            .map_err(|error| format!("{error:#}")),
+                    )
+                }));
+            }
+            Message::FolderChosen(result) => {
+                self.choosing = false;
+                match result {
+                    Ok(Some(path)) => self.folder = Some(path),
+                    Ok(None) => (),
+                    Err(error) => self.error = Some(error),
+                }
+                return self.reopen_popup().chain(self.persist());
+            }
+            Message::ResetFolder if self.editable() => {
+                self.folder = None;
+                return self.persist();
+            }
+            Message::Saved => (),
+            Message::ResetFolder => (),
             Message::TargetReady(result) => {
                 self.choosing = false;
                 match result {
                     Ok(Some((source, snapshot))) => {
                         self.source = Some(source);
+                        self.remembered_target =
+                            portal::has_token(settings::config_root().as_deref(), self.mode);
                         // The picker draws with normalized coordinates, so a
                         // downscaled copy is enough; the full-resolution
                         // snapshot stays for crop math only. A 3440x1440
@@ -424,7 +620,8 @@ impl Application for Applet {
                         }
                         let task = self.reopen_popup();
                         if self.take_pending_start() {
-                            return task.chain(self.begin_recording());
+                            let countdown = settings::countdown_applies(self.countdown, self.mode);
+                            return task.chain(self.start_recording(countdown));
                         }
                         return task;
                     }
@@ -450,11 +647,19 @@ impl Application for Applet {
                 self.image = None;
                 let task = self.close_picker(id).chain(self.reopen_popup());
                 if self.take_pending_start() {
-                    return task.chain(self.begin_recording());
+                    let countdown = settings::countdown_applies(self.countdown, self.mode);
+                    return task.chain(self.start_recording(countdown));
                 }
                 return task;
             }
             Message::CancelRegion => return self.cancel_region(),
+            Message::ForgetTarget if self.editable() => {
+                // Ask for the screen or window again on the next recording.
+                if let Some(root) = settings::config_root() {
+                    portal::forget_tokens(&root);
+                }
+                self.remembered_target = false;
+            }
             Message::ChooseFile if self.editable() => {
                 self.choosing = true;
                 self.error = None;
@@ -492,11 +697,13 @@ impl Application for Applet {
                 self.audio_loading = false;
                 match result {
                     Ok(sources) => {
-                        let previous = self.selected_audio.len();
-                        self.selected_audio
-                            .retain(|name| sources.iter().any(|source| source.name == *name));
-                        self.audio_error = (previous != self.selected_audio.len()).then(|| "A selected audio device disconnected. Review your sources before recording.".into());
+                        let removed = settings::prune_missing(&mut self.selected_audio, &sources);
                         self.sources = sources;
+                        if removed != 0 {
+                            self.audio_error = Some("A selected audio device disconnected. Review your sources before recording.".into());
+                            // Keep the saved selection in step with what exists.
+                            return self.persist();
+                        }
                     }
                     Err(error) => self.audio_error = Some(error),
                 }
@@ -507,45 +714,126 @@ impl Application for Applet {
                 } else {
                     self.selected_audio.remove(&name);
                 }
+                return self.persist();
             }
             Message::Controller(controller) => self.controller = Some(controller),
             Message::Backend(media::Event::Ready(encoders)) => self.encoders = encoders,
             Message::Backend(media::Event::Started { encoder }) => {
                 self.encoder = Some(encoder);
                 self.page = Page::Home;
-                if !self.closing {
-                    self.phase = Phase::Recording;
-                }
-                self.elapsed = Duration::ZERO;
-                self.resumed = Some(Instant::now());
+                // Every recording starts with the microphones live.
+                self.mic_muted = false;
                 // The popup would sit over the screen for the whole
                 // recording; the panel icon already carries the state.
                 self.restore_shortcut = false;
-                return self.close_foreground();
+                self.encoder_started = true;
+                // A region recording shows where it is recording, for as
+                // long as it records.
+                let border = self.show_border();
+                if self.countdown_ends.is_some() {
+                    // Still counting down. The recorder is ready and held.
+                    return border;
+                }
+                if self.release_when_started {
+                    self.release_when_started = false;
+                    // The countdown is over and the popup is gone: record.
+                    self.phase = Phase::Countdown;
+                    self.tray = Some(tray::Handle::new(tray::State::default()));
+                    return border.chain(self.release());
+                }
+                if !self.closing {
+                    self.phase = Phase::Recording;
+                    // The indicator appears when recording does, not while a
+                    // countdown still runs.
+                    self.tray = Some(tray::Handle::new(tray::State::default()));
+                }
+                self.elapsed = Duration::ZERO;
+                self.resumed = Some(Instant::now());
+                return border.chain(self.close_foreground());
+            }
+            Message::Backend(media::Event::Abandoned) => {
+                self.tray = None;
+                let border = self.hide_border();
+                self.countdown_ends = None;
+                self.release_when_started = false;
+                self.encoder_started = false;
+                self.phase = Phase::Idle;
+                self.resumed = None;
+                // Drops the capture: its portal session closes with it.
+                self.clear_target();
+                return border;
+            }
+            Message::BeginNow(request) if self.phase == Phase::Starting => {
+                return self.dispatch(request, false, Phase::Starting);
+            }
+            Message::CountdownTick => {
+                if let Some(end) = self.countdown_ends
+                    && Instant::now() >= end
+                {
+                    self.countdown_ends = None;
+                    // Close the counting surface first; the dismissal
+                    // animation must be over before anything is recorded.
+                    return self.close_for_start().chain(cosmic::task::future(async {
+                        tokio::time::sleep(DISMISSAL).await;
+                        Message::CountdownElapsed
+                    }));
+                }
+            }
+            Message::CountdownElapsed => {
+                if self.phase != Phase::Countdown {
+                    return Task::none();
+                }
+                self.phase = Phase::Starting;
+                if self.encoder_started {
+                    return self.release();
+                }
+                self.release_when_started = true;
+            }
+            Message::CancelCountdown if self.countdown_ends.is_some() => {
+                self.countdown_ends = None;
+                self.phase = Phase::Idle;
+                self.resumed = None;
+                self.encoder_started = false;
+                // Nothing was written; this drops the held recording, and
+                // dropping the capture closes its portal session.
+                self.clear_target();
+                return self.send(media::Command::Stop, Phase::Idle);
             }
             Message::Backend(media::Event::Paused(elapsed)) => {
                 self.phase = Phase::Paused;
                 self.elapsed = elapsed;
                 self.resumed = None;
+                self.update_tray();
             }
+            Message::Backend(media::Event::MicMuted(muted)) => self.mic_muted = muted,
             Message::Backend(media::Event::Resumed(elapsed)) => {
+                // The recording is under way; a later failure behaves as for
+                // any other recording.
+                self.closed_for_start = false;
                 self.phase = Phase::Recording;
                 self.elapsed = elapsed;
                 self.resumed = Some(Instant::now());
+                self.update_tray();
             }
             Message::Backend(media::Event::Finished(path)) => {
+                self.tray = None;
+                let border = self.hide_border();
                 self.phase = Phase::Idle;
                 self.page = Page::Home;
                 self.resumed = None;
                 self.clear_target();
                 self.destination = None;
                 self.saved = Some(path);
-                if self.closing {
-                    return iced::exit();
-                }
+                return if self.closing {
+                    border.chain(iced::exit())
+                } else {
+                    border
+                };
             }
             Message::Backend(media::Event::Failed(error)) => {
                 eprintln!("Recording failed: {error}");
+                self.tray = None;
+                let border = self.hide_border();
                 self.phase = Phase::Idle;
                 self.page = Page::Home;
                 self.pending_start = false;
@@ -554,6 +842,16 @@ impl Application for Applet {
                 self.error = Some(error);
                 // A close request must not discard a recovery/error message.
                 self.closing = false;
+                // The popup was closed to keep it out of a recording that
+                // never began: bring it back, or the failure is invisible.
+                self.countdown_ends = None;
+                self.release_when_started = false;
+                self.encoder_started = false;
+                if self.closed_for_start {
+                    self.closed_for_start = false;
+                    return border.chain(self.reopen_popup());
+                }
+                return border;
             }
             Message::Start if self.can_begin() => {
                 self.pending_start = true;
@@ -568,6 +866,29 @@ impl Application for Applet {
             }
             Message::Stop if matches!(self.phase, Phase::Recording | Phase::Paused) => {
                 return self.send(media::Command::Stop, Phase::Stopping);
+            }
+            // The status area's menu is the popup's buttons by another route.
+            Message::Tray(action) => {
+                let message = match action {
+                    tray::Action::Pause => Message::Pause,
+                    tray::Action::Resume => Message::Resume,
+                    tray::Action::Stop => Message::Stop,
+                    tray::Action::Open => Message::TrayOpen,
+                };
+                return self.update(message);
+            }
+            Message::TrayOpen if !self.standalone && self.popup.is_none() => {
+                return self.open_popup();
+            }
+            Message::TrayOpen => (),
+            Message::ToggleMic if self.phase == Phase::Recording && self.has_microphone() => {
+                // The phase stays as it is; the backend confirms the new state.
+                if let Some(controller) = &self.controller
+                    && let Err(error) =
+                        controller.send(media::Command::SetMicMuted(!self.mic_muted))
+                {
+                    self.error = Some(error.to_string());
+                }
             }
             Message::DismissError => self.error = None,
             Message::ShowCapture => self.page = Page::Capture,
@@ -588,7 +909,9 @@ impl Application for Applet {
                     Message::LinkOpened
                 });
             }
-            Message::LinkOpened | Message::Tick => (),
+            Message::LinkOpened => (),
+            // The timer advances once a second; so does the status area's.
+            Message::Tick => self.update_tray(),
             _ => (),
         }
         Task::none()
@@ -620,6 +943,9 @@ impl Application for Applet {
         if self.shortcut == Some(id) {
             return view::shortcut(self);
         }
+        if self.border == Some(id) {
+            return view::border(self);
+        }
         if self.standalone {
             container(view::popup(self))
                 .class(cosmic::theme::Container::WindowBackground)
@@ -650,6 +976,14 @@ impl Applet {
             && !self.audio_loading
     }
 
+    /// Whether a microphone is among the selected sources: only then is
+    /// there something to mute. System audio alone is never muted.
+    fn has_microphone(&self) -> bool {
+        self.sources
+            .iter()
+            .any(|source| !source.output && self.selected_audio.contains(&source.name))
+    }
+
     fn can_start(&self) -> bool {
         self.can_begin() && self.source.is_some() && self.crop.is_some()
     }
@@ -660,24 +994,34 @@ impl Applet {
         pending && self.can_start()
     }
 
-    /// A ready-to-use destination in Videos with a timestamped name, bumped
-    /// past any existing file: recordings never overwrite anything.
+    /// A ready-to-use destination in the save folder with a timestamped
+    /// name, bumped past any existing file: recordings never overwrite
+    /// anything.
     fn auto_destination(&self) -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let folder = {
-            let videos = home.join("Videos");
-            if videos.is_dir() { videos } else { home }
-        };
-        let stamp = chrono::Local::now().format("%Y-%m-%d %H-%M-%S");
-        let mut path = folder.join(format!("Clippy Cord {stamp}.mp4"));
-        let mut suffix = 2;
-        while path.exists() {
-            path = folder.join(format!("Clippy Cord {stamp} ({suffix}).mp4"));
-            suffix += 1;
+        settings::automatic_destination(self.folder.as_deref())
+    }
+
+    /// The settings that persist, as the applet holds them.
+    fn settings(&self) -> Settings {
+        let mut audio: Vec<String> = self.selected_audio.iter().cloned().collect();
+        audio.sort();
+        Settings {
+            mode: self.mode,
+            audio,
+            folder: self.folder.clone(),
+            quality: self.quality,
+            countdown: self.countdown,
         }
-        path
+    }
+
+    /// Saves the settings on a worker thread. Saving is best-effort: a
+    /// failure is reported in the log and nothing else changes.
+    fn persist(&self) -> Task {
+        let settings = self.settings();
+        cosmic::task::future(async move {
+            let _ = tokio::task::spawn_blocking(move || settings::save(&settings)).await;
+            Message::Saved
+        })
     }
 
     fn clear_target(&mut self) {
@@ -832,9 +1176,10 @@ impl Applet {
         let mode = self.mode;
         cosmic::task::future(async move {
             let result = async {
-                let Some(capture) = portal::select(mode).await? else {
+                let Some(grant) = portal::select(mode).await? else {
                     return anyhow::Ok(None);
                 };
+                let capture = grant.capture;
                 let opened = tokio::task::spawn_blocking(move || media::open(capture)).await??;
                 anyhow::Ok(Some((Arc::new(opened.0), opened.1)))
             }
@@ -843,48 +1188,175 @@ impl Applet {
         })
     }
 
-    fn begin_recording(&mut self) -> Task {
+    /// Everything the recorder needs for the recording that is starting.
+    fn recording_request(&self) -> StartRequest {
+        let selected = |name: &String| self.selected_audio.contains(name);
         let request_audio = self
             .sources
             .iter()
-            .filter(|source| self.selected_audio.contains(&source.name))
+            .filter(|source| selected(&source.name))
             .map(|source| source.name.clone())
             .collect();
-        let source = self
-            .source
-            .clone()
-            .expect("recording starts only after a capture source is open");
-        let destination = match &self.destination {
-            Some(path) => path.clone(),
-            None => self.auto_destination(),
-        };
         // Mix at the rate the selected devices actually run at; the
         // server default (and a sane fallback) covers the rest.
         let sample_rate = self
             .sources
             .iter()
-            .filter(|source| self.selected_audio.contains(&source.name))
+            .filter(|source| selected(&source.name))
             .find_map(|source| source.rate)
             .unwrap_or(48000);
-        let crop = self
-            .crop
-            .expect("recording starts only after a crop is chosen");
+        StartRequest {
+            source: self
+                .source
+                .clone()
+                .expect("recording starts only after a capture source is open"),
+            destination: match &self.destination {
+                Some(path) => path.clone(),
+                None => self.auto_destination(),
+            },
+            audio: request_audio,
+            crop: self
+                .crop
+                .expect("recording starts only after a crop is chosen"),
+            sample_rate,
+            quality: self.quality,
+        }
+    }
+
+    /// Hands a request to the recorder, held (for a countdown) or recording.
+    fn dispatch(&mut self, request: StartRequest, hold: bool, phase: Phase) -> Task {
+        self.send(
+            media::Command::Start {
+                source: request.source,
+                destination: request.destination,
+                audio: request.audio,
+                crop: request.crop,
+                sample_rate: request.sample_rate,
+                quality: request.quality,
+                hold,
+            },
+            phase,
+        )
+    }
+
+    /// Starts a recording, after a countdown when one applies.
+    ///
+    /// This app's own surfaces must not be in the recording. A countdown
+    /// shows in the popup while the encoder starts behind it, held: nothing
+    /// is written until the countdown ends and the popup has closed. Without
+    /// a countdown the popup closes first and the encoder starts once its
+    /// dismissal animation is over.
+    fn start_recording(&mut self, countdown: bool) -> Task {
+        let request = self.recording_request();
         self.error = None;
         self.saved = None;
         // Otherwise the timer shows the previous recording's total
         // while the encoder chain is being probed.
         self.elapsed = Duration::ZERO;
         self.resumed = None;
-        self.send(
-            media::Command::Start {
-                source,
-                destination,
-                audio: request_audio,
-                crop,
-                sample_rate,
-            },
-            Phase::Starting,
-        )
+        self.mic_muted = false;
+        self.encoder_started = false;
+        self.release_when_started = false;
+        if countdown {
+            self.countdown_ends = Some(Instant::now() + COUNTDOWN);
+            self.dispatch(request, true, Phase::Countdown)
+        } else {
+            self.countdown_ends = None;
+            self.closed_for_start = true;
+            self.phase = Phase::Starting;
+            self.close_foreground()
+                .chain(cosmic::task::future(async move {
+                    tokio::time::sleep(DISMISSAL).await;
+                    Message::BeginNow(request)
+                }))
+        }
+    }
+
+    /// Brings the status-area indicator up to date: the timer, and whether
+    /// the recording is paused.
+    fn update_tray(&self) {
+        if let Some(tray) = &self.tray {
+            tray.update(tray::State {
+                elapsed: self.recording_time(),
+                paused: matches!(self.phase, Phase::Pausing | Phase::Paused),
+            });
+        }
+    }
+
+    /// The recording's length so far, pauses left out.
+    fn recording_time(&self) -> Duration {
+        self.elapsed
+            + self
+                .resumed
+                .map(|instant| instant.elapsed())
+                .unwrap_or_default()
+    }
+
+    /// Shows the click-through border around the region being recorded.
+    fn show_border(&mut self) -> Task {
+        let frame = self.crop.zip(
+            self.snapshot
+                .as_ref()
+                .map(|snapshot| (snapshot.width, snapshot.height)),
+        );
+        if self.standalone || self.mode != Mode::Region || self.closing || self.border.is_some() {
+            return Task::none();
+        }
+        // Without a region there is nothing to outline.
+        let Some((crop, stream)) = frame else {
+            return Task::none();
+        };
+        self.border_frame = Some((stream, crop));
+        self.border_surface = None;
+        let id = window::Id::unique();
+        self.border = Some(id);
+        cosmic::task::message(cosmic::Action::Surface(
+            cosmic::surface::action::app_layer_shell::<Self>(
+                |_app: &Self| cosmic::surface::action::LiveSettings {
+                    blur: Some(false),
+                    ..Default::default()
+                },
+                move |_app: &mut Self| {
+                    cosmic::iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings {
+                        id,
+                        layer: cosmic::cctk::sctk::shell::wlr_layer::Layer::Top,
+                        // Neither keyboard nor pointer: an overlay, not a
+                        // window. The input region is emptied once sized.
+                        keyboard_interactivity:
+                            cosmic::cctk::sctk::shell::wlr_layer::KeyboardInteractivity::None,
+                        anchor: cosmic::cctk::sctk::shell::wlr_layer::Anchor::all(),
+                        namespace: "clippy-cord-region-border".to_string(),
+                        exclusive_zone: -1,
+                        ..Default::default()
+                    }
+                },
+                Some(Box::new(|app: &Self| {
+                    view::border(app).map(cosmic::Action::App)
+                })),
+            ),
+        ))
+    }
+
+    /// Removes the border. It lives exactly as long as the recording.
+    fn hide_border(&mut self) -> Task {
+        self.border_frame = None;
+        self.border_surface = None;
+        self.border
+            .take()
+            .map(destroy_layer)
+            .unwrap_or_else(Task::none)
+    }
+
+    /// Closes the popup and the shortcut card ahead of a recording.
+    fn close_for_start(&mut self) -> Task {
+        self.closed_for_start = true;
+        self.close_foreground()
+    }
+
+    /// Opens a held recording: the countdown is over and the popup is gone.
+    fn release(&mut self) -> Task {
+        self.phase = Phase::Countdown;
+        self.send(media::Command::Resume, Phase::Resuming)
     }
 }
 

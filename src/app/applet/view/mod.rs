@@ -1,5 +1,8 @@
 mod about;
 mod audio;
+mod border;
+
+pub(super) use border::FrameSize;
 mod capture;
 mod home;
 mod picker;
@@ -63,7 +66,7 @@ pub(super) fn popup(app: &Applet) -> Element<'_, Message> {
         Page::Home => home::page(app),
         Page::Capture => capture::page(app),
         Page::Audio => audio::page(app),
-        Page::Settings => settings::page(),
+        Page::Settings => settings::page(app),
         Page::About => about::page(),
     };
     content = content
@@ -79,6 +82,10 @@ pub(super) fn popup(app: &Applet) -> Element<'_, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+pub(super) fn border(app: &Applet) -> Element<'_, Message> {
+    border::view(app.border_frame, app.border_surface)
 }
 
 pub(super) fn picker(app: &Applet) -> Element<'_, Message> {
