@@ -1,6 +1,8 @@
 use cosmic::Element;
+use cosmic::iced::core::text::LineHeight;
 use cosmic::iced::{Alignment, Length};
 use cosmic::widget::{self, container, text};
+use std::borrow::Cow;
 
 use super::super::{Applet, Message, Phase};
 use super::error_notice;
@@ -38,14 +40,14 @@ pub(super) fn page(app: &Applet) -> Element<'_, Message> {
         content = content
             .push(text::heading("Get ready"))
             .push(
-                container(
-                    text::body(if seconds == 0 {
+                container(display(
+                    if seconds == 0 {
                         "".to_owned()
                     } else {
                         seconds.to_string()
-                    })
-                    .size(72),
-                )
+                    },
+                    COUNTDOWN_DIGIT_SIZE,
+                ))
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .padding(8)
@@ -179,7 +181,7 @@ fn timer(app: &Applet) -> Element<'_, Message> {
                     .push(widget::icon::from_svg_bytes(bytes).icon().size(24))
                     .push(text::heading(app.phase.label())),
             )
-            .push(text::body(format_elapsed(elapsed.as_secs())).size(40))
+            .push(display(format_elapsed(elapsed.as_secs()), TIMER_SIZE))
             .push(text::caption(
                 app.encoder
                     .map(|encoder| encoder.label)
@@ -191,6 +193,32 @@ fn timer(app: &Applet) -> Element<'_, Message> {
     .width(Length::Fill)
     .class(cosmic::theme::Container::Card)
     .into()
+}
+
+/// Font size of the countdown digit, in logical pixels.
+pub(crate) const COUNTDOWN_DIGIT_SIZE: f32 = 72.0;
+/// Font size of the elapsed time while recording.
+pub(crate) const TIMER_SIZE: f32 = 40.0;
+/// Line height of display-size text, as a multiple of its font size: the
+/// ratio of libcosmic's own typography (a 14 px body on 21 px lines).
+const DISPLAY_LINE_HEIGHT: f32 = 1.5;
+
+/// The line height for text of `size`. `text::body` pins its line to 21 px
+/// whatever the font size, so a 40 or 72 px digit set with `.size()` alone is
+/// laid out in a 21 px box and its glyphs run over the rows above and below.
+#[must_use]
+pub(crate) fn display_line_height(size: f32) -> LineHeight {
+    LineHeight::Absolute((size * DISPLAY_LINE_HEIGHT).into())
+}
+
+/// Body text at display size, on a line that fits it.
+fn display<'a>(
+    content: impl Into<Cow<'a, str>> + 'a,
+    size: f32,
+) -> cosmic::widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    text::body(content)
+        .size(size)
+        .line_height(display_line_height(size))
 }
 
 fn start_label(app: &Applet) -> &'static str {
@@ -319,8 +347,9 @@ fn format_elapsed(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioDevices, audio_summary, capture_hint, countdown_label, countdown_remaining,
-        destination_description, encoder_summary, format_elapsed, mic_button_label,
+        AudioDevices, COUNTDOWN_DIGIT_SIZE, TIMER_SIZE, audio_summary, capture_hint,
+        countdown_label, countdown_remaining, destination_description, display_line_height,
+        encoder_summary, format_elapsed, mic_button_label,
     };
     use crate::portal::Mode;
     use crate::quality::{FrameRate, Quality};
@@ -364,6 +393,17 @@ mod tests {
         assert_eq!(countdown_remaining(now + Duration::from_millis(1), now), 1);
         assert_eq!(countdown_remaining(now, now), 0, "the countdown is over");
         assert_eq!(countdown_remaining(now - Duration::from_secs(1), now), 0);
+    }
+
+    #[test]
+    fn display_sized_digits_get_a_line_box_that_fits_them() {
+        // A 72 px digit in body text's fixed 21 px line spilled over the
+        // heading above and the caption below; the timer did the same.
+        for size in [COUNTDOWN_DIGIT_SIZE, TIMER_SIZE] {
+            let line = display_line_height(size).to_absolute(size.into()).0;
+            assert!(line >= size, "{size} px text on a {line} px line");
+            assert_ne!(line, 21.0, "body text's line height must not leak in");
+        }
     }
 
     #[test]

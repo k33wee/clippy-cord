@@ -18,6 +18,7 @@ use cosmic::{Application, Element};
 use futures_util::SinkExt;
 
 use crate::audio;
+use crate::border_process;
 use crate::encoder::Encoder;
 use crate::geometry::Crop;
 use crate::geometry::Selection;
@@ -121,6 +122,8 @@ pub enum Message {
     StopViaIpc(Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<bool>>>>),
     ShortcutFocused(window::Id),
     ShortcutUnfocused(window::Id),
+    /// A layer surface has its size: from its first configure, which iced
+    /// reports as `Opened`, or from a later `Resized`.
     ShortcutSized(window::Id, iced::Size),
     ShortcutUnfocusSettled(u64),
     DismissShortcut,
@@ -167,13 +170,9 @@ pub struct Applet {
     shortcut_epoch: u64,
     picker: Option<window::Id>,
     /// The click-through border around a recorded region, while one is
-    /// being recorded.
-    border: Option<window::Id>,
-    /// The recorded region, in stream pixels, and the stream's size.
-    border_frame: Option<view::FrameSize>,
-    /// The output's size in logical pixels, once the compositor has
-    /// configured the border surface.
-    border_surface: Option<iced::Size>,
+    /// being recorded: a child process (see `border_process`), which ends
+    /// with the recording.
+    border: Option<std::process::Child>,
     mode: Mode,
     quality: Quality,
     /// Whether a countdown runs before a screen recording starts.
@@ -253,8 +252,6 @@ impl Application for Applet {
             shortcut_epoch: 0,
             picker: None,
             border: None,
-            border_frame: None,
-            border_surface: None,
             mode: Mode::Screen,
             quality: Quality::default(),
             countdown: true,
@@ -449,15 +446,6 @@ impl Application for Applet {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     Message::ShortcutUnfocusSettled(epoch)
                 });
-            }
-            Message::ShortcutSized(id, size) if self.border == Some(id) => {
-                self.border_surface = Some(size);
-                // Click-through: an empty input region leaves the whole
-                // surface to the desktop underneath.
-                return iced::platform_specific::shell::commands::layer_surface::set_input_zone(
-                    id,
-                    Some(Vec::new()),
-                );
             }
             Message::ShortcutSized(id, size) if self.shortcut == Some(id) => {
                 return iced::platform_specific::shell::commands::layer_surface::set_input_zone(
@@ -728,18 +716,20 @@ impl Application for Applet {
                 self.restore_shortcut = false;
                 self.encoder_started = true;
                 // A region recording shows where it is recording, for as
-                // long as it records.
-                let border = self.show_border();
+                // long as it records. Not yet during a countdown, when the
+                // popup is still open: the border comes once that is gone,
+                // in `CountdownElapsed`.
                 if self.countdown_ends.is_some() {
                     // Still counting down. The recorder is ready and held.
-                    return border;
+                    return Task::none();
                 }
+                self.show_border();
                 if self.release_when_started {
                     self.release_when_started = false;
                     // The countdown is over and the popup is gone: record.
                     self.phase = Phase::Countdown;
                     self.tray = Some(tray::Handle::new(tray::State::default()));
-                    return border.chain(self.release());
+                    return self.release();
                 }
                 if !self.closing {
                     self.phase = Phase::Recording;
@@ -749,11 +739,11 @@ impl Application for Applet {
                 }
                 self.elapsed = Duration::ZERO;
                 self.resumed = Some(Instant::now());
-                return border.chain(self.close_foreground());
+                return self.close_foreground();
             }
             Message::Backend(media::Event::Abandoned) => {
                 self.tray = None;
-                let border = self.hide_border();
+                self.hide_border();
                 self.countdown_ends = None;
                 self.release_when_started = false;
                 self.encoder_started = false;
@@ -761,7 +751,6 @@ impl Application for Applet {
                 self.resumed = None;
                 // Drops the capture: its portal session closes with it.
                 self.clear_target();
-                return border;
             }
             Message::BeginNow(request) if self.phase == Phase::Starting => {
                 return self.dispatch(request, false, Phase::Starting);
@@ -784,6 +773,9 @@ impl Application for Applet {
                     return Task::none();
                 }
                 self.phase = Phase::Starting;
+                // The popup has been closed and its dismissal has had time to
+                // settle: nothing of ours is on the screen but the border.
+                self.show_border();
                 if self.encoder_started {
                     return self.release();
                 }
@@ -817,7 +809,7 @@ impl Application for Applet {
             }
             Message::Backend(media::Event::Finished(path)) => {
                 self.tray = None;
-                let border = self.hide_border();
+                self.hide_border();
                 self.phase = Phase::Idle;
                 self.page = Page::Home;
                 self.resumed = None;
@@ -825,15 +817,15 @@ impl Application for Applet {
                 self.destination = None;
                 self.saved = Some(path);
                 return if self.closing {
-                    border.chain(iced::exit())
+                    iced::exit()
                 } else {
-                    border
+                    Task::none()
                 };
             }
             Message::Backend(media::Event::Failed(error)) => {
                 eprintln!("Recording failed: {error}");
                 self.tray = None;
-                let border = self.hide_border();
+                self.hide_border();
                 self.phase = Phase::Idle;
                 self.page = Page::Home;
                 self.pending_start = false;
@@ -849,9 +841,8 @@ impl Application for Applet {
                 self.encoder_started = false;
                 if self.closed_for_start {
                     self.closed_for_start = false;
-                    return border.chain(self.reopen_popup());
+                    return self.reopen_popup();
                 }
-                return border;
             }
             Message::Start if self.can_begin() => {
                 self.pending_start = true;
@@ -942,9 +933,6 @@ impl Application for Applet {
         }
         if self.shortcut == Some(id) {
             return view::shortcut(self);
-        }
-        if self.border == Some(id) {
-            return view::border(self);
         }
         if self.standalone {
             container(view::popup(self))
@@ -1153,9 +1141,12 @@ impl Applet {
         if self.standalone {
             window::close(id)
         } else {
-            cosmic::task::message(cosmic::Action::Surface(
-                cosmic::surface::action::destroy_layer_shell(id),
-            ))
+            // The direct command, as for the border. Routed as a
+            // `cosmic::Action::Surface` message instead, the destroy never
+            // reached the compositor: the full-screen picker stayed mapped
+            // with exclusive keyboard and its input region, a desktop nobody
+            // could click for the rest of the session.
+            iced::platform_specific::shell::commands::layer_surface::destroy_layer_surface(id)
         }
     }
 
@@ -1293,58 +1284,54 @@ impl Applet {
     }
 
     /// Shows the click-through border around the region being recorded.
-    fn show_border(&mut self) -> Task {
+    ///
+    /// In a process of its own, on its own Wayland connection: on the one
+    /// this applet shares with the panel, the compositor hands a full-screen
+    /// layer surface the pointer and the keyboard whatever its input region,
+    /// and the desktop is frozen for the whole recording (`border_process`).
+    fn show_border(&mut self) {
         let frame = self.crop.zip(
             self.snapshot
                 .as_ref()
                 .map(|snapshot| (snapshot.width, snapshot.height)),
         );
         if self.standalone || self.mode != Mode::Region || self.closing || self.border.is_some() {
-            return Task::none();
+            return;
         }
         // Without a region there is nothing to outline.
         let Some((crop, stream)) = frame else {
-            return Task::none();
+            return;
         };
-        self.border_frame = Some((stream, crop));
-        self.border_surface = None;
-        let id = window::Id::unique();
-        self.border = Some(id);
-        cosmic::task::message(cosmic::Action::Surface(
-            cosmic::surface::action::app_layer_shell::<Self>(
-                |_app: &Self| cosmic::surface::action::LiveSettings {
-                    blur: Some(false),
-                    ..Default::default()
-                },
-                move |_app: &mut Self| {
-                    cosmic::iced::platform_specific::runtime::wayland::layer_surface::SctkLayerSurfaceSettings {
-                        id,
-                        layer: cosmic::cctk::sctk::shell::wlr_layer::Layer::Top,
-                        // Neither keyboard nor pointer: an overlay, not a
-                        // window. The input region is emptied once sized.
-                        keyboard_interactivity:
-                            cosmic::cctk::sctk::shell::wlr_layer::KeyboardInteractivity::None,
-                        anchor: cosmic::cctk::sctk::shell::wlr_layer::Anchor::all(),
-                        namespace: "clippy-cord-region-border".to_string(),
-                        exclusive_zone: -1,
-                        ..Default::default()
-                    }
-                },
-                Some(Box::new(|app: &Self| {
-                    view::border(app).map(cosmic::Action::App)
-                })),
-            ),
-        ))
+        let color: iced::Color = cosmic::theme::active().cosmic().accent_color().into();
+        let component = |value: f32| u32::from((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let border = border_process::Border {
+            crop,
+            stream,
+            accent: (component(color.r) << 16) | (component(color.g) << 8) | component(color.b),
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            eprintln!("Border: cannot find this executable to draw it.");
+            return;
+        };
+        match std::process::Command::new(exe)
+            .arg("--border")
+            .arg(border.arguments())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => self.border = Some(child),
+            Err(error) => eprintln!("Border: cannot start the border process: {error}"),
+        }
     }
 
     /// Removes the border. It lives exactly as long as the recording.
-    fn hide_border(&mut self) -> Task {
-        self.border_frame = None;
-        self.border_surface = None;
-        self.border
-            .take()
-            .map(destroy_layer)
-            .unwrap_or_else(Task::none)
+    fn hide_border(&mut self) {
+        if let Some(mut child) = self.border.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Closes the popup and the shortcut card ahead of a recording.
@@ -1378,7 +1365,14 @@ fn shortcut_surface_event(
     match event {
         iced::Event::Window(window::Event::Focused) => Some(Message::ShortcutFocused(id)),
         iced::Event::Window(window::Event::Unfocused) => Some(Message::ShortcutUnfocused(id)),
-        iced::Event::Window(window::Event::Resized(size)) => Some(Message::ShortcutSized(id, size)),
+        // A layer surface stretched over all four edges is configured once,
+        // at the output's size, and never resized again. That one configure
+        // is reported as `Opened`, so listening for `Resized` alone never
+        // learns the size: the border drew nothing and kept its input.
+        iced::Event::Window(window::Event::Opened { size, .. })
+        | iced::Event::Window(window::Event::Resized(size)) => {
+            Some(Message::ShortcutSized(id, size))
+        }
         iced::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Layer(
             wayland::LayerEvent::Focused,
             _,
@@ -1401,5 +1395,40 @@ mod tests {
     fn recording_states_are_explicit_and_distinguishable() {
         assert_ne!(Phase::Recording.label(), Phase::Paused.label());
         assert_ne!(Phase::Paused.label(), Phase::Stopping.label());
+    }
+
+    /// iced reports a layer surface's one and only configure as `Opened`.
+    /// Missing it left the border unsized: drawn nothing, took all input.
+    #[test]
+    fn a_layer_surface_is_sized_by_its_first_configure_as_well_as_by_a_resize() {
+        let id = window::Id::unique();
+        let size = iced::Size::new(2752.0, 1152.0);
+        let opened = shortcut_surface_event(
+            iced::Event::Window(window::Event::Opened {
+                size,
+                position: Default::default(),
+            }),
+            iced::event::Status::Ignored,
+            id,
+        );
+        assert!(
+            matches!(
+                opened,
+                Some(Message::ShortcutSized(got, got_size)) if got == id && got_size == size
+            ),
+            "{opened:?}"
+        );
+        let resized = shortcut_surface_event(
+            iced::Event::Window(window::Event::Resized(size)),
+            iced::event::Status::Ignored,
+            id,
+        );
+        assert!(
+            matches!(
+                resized,
+                Some(Message::ShortcutSized(got, got_size)) if got == id && got_size == size
+            ),
+            "{resized:?}"
+        );
     }
 }

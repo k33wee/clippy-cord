@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audio;
+pub mod border_process;
 pub mod cli;
 pub mod encoder;
 pub mod geometry;

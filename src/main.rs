@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 use cosmic_applet_clippy_cord::app::Applet;
+use cosmic_applet_clippy_cord::border_process;
 use cosmic_applet_clippy_cord::cli::{self, Command};
 
 /// A command-line mode succeeded.
@@ -11,8 +12,24 @@ const FAILURE: u8 = 1;
 const USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    // The border around a recorded region is drawn by a child process of
+    // the applet, on a Wayland connection of its own (see `border_process`).
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(value) = arguments
+        .iter()
+        .position(|argument| argument == "--border")
+        .and_then(|position| arguments.get(position + 1))
+    {
+        return match border_process::Border::parse(value).and_then(border_process::run) {
+            Ok(()) => ExitCode::from(SUCCESS),
+            Err(error) => {
+                eprintln!("Border: {error:#}");
+                ExitCode::from(FAILURE)
+            }
+        };
+    }
     // Scripting modes come first; with none of them, the applet runs.
-    let command = match cli::parse(std::env::args().skip(1)) {
+    let command = match cli::parse(arguments) {
         Ok(None) => return applet(),
         Ok(Some(command)) => command,
         Err(usage) => {
